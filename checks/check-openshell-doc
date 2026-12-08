@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Verify README.md stays in sync with providers/texas-inference.yaml and writing rules."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import pathlib
+import re
+import sys
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+DEFAULT_DOC = REPO_ROOT / "README.md"
+DEFAULT_PROFILE = REPO_ROOT / "providers" / "texas-inference.yaml"
+BANNED_MODELS_FILE = REPO_ROOT / "checks" / "banned-model-names.txt"
+PROVIDER_CHECK_PATH = REPO_ROOT / "checks" / "check-openshell-provider"
+
+BREAK_CHOICES = ("stale-command", "hardcoded-model")
+
+REQUIRED_CLI_SNIPPETS = (
+    "providers/texas-inference.yaml",
+    "openshell provider profile lint",
+    "openshell provider profile import",
+    "--global",
+    "openshell provider create",
+    "--from-existing",
+    "openshell sandbox create",
+    "Intel TDX",
+    "ti-sec",
+)
+
+FORBIDDEN_SNIPPETS = (
+    "openshell inference set",
+    "inference.local",
+)
+
+# British spelling and trailing comma tag hard failures matching house writing rules.
+BRITISH_SPELLINGS = (
+    "colour",
+    "colours",
+    "favour",
+    "favours",
+    "behaviour",
+    "behaviours",
+    "honour",
+    "labour",
+    "neighbour",
+    "centre",
+    "centres",
+    "metre",
+    "metres",
+    "fibre",
+    "litre",
+    "organise",
+    "organised",
+    "organising",
+    "organisation",
+    "recognise",
+    "recognised",
+    "realise",
+    "realised",
+    "analyse",
+    "analysed",
+    "optimise",
+    "optimised",
+    "optimising",
+    "prioritise",
+    "prioritised",
+    "minimise",
+    "minimised",
+    "maximise",
+    "maximised",
+    "standardise",
+    "customise",
+    "customised",
+    "visualise",
+    "utilise",
+    "utilised",
+    "authorise",
+    "authorised",
+    "catalogue",
+    "dialogue",
+    "cancelled",
+    "cancelling",
+    "modelling",
+    "modelled",
+    "labelled",
+    "labelling",
+    "travelled",
+    "travelling",
+    "defence",
+    "offence",
+    "licence",
+    "practise",
+    "grey",
+    "fulfil",
+    "enrol",
+    "skilful",
+    "cheque",
+    "programme",
+    "programmes",
+)
+
+TRAILING_COMMA_TAG_RE = re.compile(r",\s+(?:not|never|though|however|instead|rather)\b", re.IGNORECASE)
+
+
+def load_provider_parser():
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("check_openshell_provider", str(PROVIDER_CHECK_PATH))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    if spec is None:
+        raise RuntimeError(f"Unable to load {PROVIDER_CHECK_PATH}")
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod.parse_profile_yaml
+
+
+def strip_fenced_code_blocks(text: str) -> str:
+    return re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+
+
+def load_banned_model_names(path: pathlib.Path) -> list[str]:
+    names: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        item = line.strip()
+        if not item or item.startswith("#"):
+            continue
+        names.append(item)
+    return names
+
+
+def apply_break(text: str, break_name: str) -> str:
+    if break_name == "stale-command":
+        return text.replace(
+            "openshell provider profile lint",
+            "openshell inference set --provider texas-inference",
+            1,
+        )
+    if break_name == "hardcoded-model":
+        return text + "\nExample model: ergo\n"
+    raise ValueError(f"Unknown --break name: {break_name}")
+
+
+def validate_doc_text(text: str, profile_text: str, banned_models: list[str]) -> list[str]:
+    errors: list[str] = []
+
+    parse_profile_yaml = load_provider_parser()
+    try:
+        profile = parse_profile_yaml(profile_text)
+    except ValueError as exc:
+        return [f"profile YAML parse error: {exc}"]
+
+    for snippet in REQUIRED_CLI_SNIPPETS:
+        if snippet not in text:
+            errors.append(f"doc missing required snippet: {snippet!r}")
+
+    for snippet in FORBIDDEN_SNIPPETS:
+        if snippet in text:
+            errors.append(f"doc contains removed OpenShell command or host: {snippet!r}")
+
+    # Verify doc stays in sync with parsed profile fields.
+    provider_id = profile.get("id")
+    if isinstance(provider_id, str) and provider_id not in text:
+        errors.append(f"doc missing profile id {provider_id!r}")
+
+    for cred in profile.get("credentials") or []:
+        for env_var in cred.get("env_vars") or []:
+            if env_var not in text:
+                errors.append(f"doc missing profile env var {env_var!r}")
+
+    for ep in profile.get("endpoints") or []:
+        host = ep.get("host")
+        port = ep.get("port")
+        path = ep.get("path")
+        if host and str(host) not in text:
+            errors.append(f"doc missing endpoint host {host!r}")
+        if port and str(port) not in text:
+            errors.append(f"doc missing endpoint port {port!r}")
+        if path and str(path) not in text:
+            errors.append(f"doc missing endpoint path {path!r}")
+
+    for model in banned_models:
+        pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(model)}(?![A-Za-z0-9])", re.IGNORECASE)
+        if pattern.search(text):
+            errors.append(f"doc contains banned model name '{model}'")
+
+    prose = strip_fenced_code_blocks(text)
+    if "\u2014" in prose or "\u2013" in prose:
+        errors.append("doc prose contains forbidden em dash or en dash")
+    if ";" in prose:
+        errors.append("doc prose contains forbidden semicolon")
+    for banned_word in ("against", "sealed"):
+        if re.search(rf"\b{banned_word}\b", prose, re.IGNORECASE):
+            errors.append(f"doc prose contains forbidden word '{banned_word}'")
+    for brit in BRITISH_SPELLINGS:
+        if re.search(rf"\b{re.escape(brit)}\b", prose, re.IGNORECASE):
+            errors.append(f"doc prose contains British spelling '{brit}'")
+    if TRAILING_COMMA_TAG_RE.search(prose):
+        errors.append("doc prose contains trailing comma tag (', not' / ', instead' / ', though')")
+
+    return errors
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Verify README.md matches the provider profile.")
+    parser.add_argument("--doc", type=pathlib.Path, default=DEFAULT_DOC, help="Path to documentation file.")
+    parser.add_argument("--profile", type=pathlib.Path, default=DEFAULT_PROFILE, help="Path to profile YAML.")
+    parser.add_argument("--break", dest="break_name", choices=BREAK_CHOICES, help="Plant a failure case.")
+    args = parser.parse_args()
+
+    if not args.doc.is_file():
+        print(f"FAIL: doc not found: {args.doc}")
+        return 1
+    if not args.profile.is_file():
+        print(f"FAIL: profile not found: {args.profile}")
+        return 1
+    if not BANNED_MODELS_FILE.is_file():
+        print(f"FAIL: banned model list not found: {BANNED_MODELS_FILE}")
+        return 1
+
+    doc_text = args.doc.read_text(encoding="utf-8")
+    if args.break_name:
+        doc_text = apply_break(doc_text, args.break_name)
+
+    profile_text = args.profile.read_text(encoding="utf-8")
+    banned_models = load_banned_model_names(BANNED_MODELS_FILE)
+    errors = validate_doc_text(doc_text, profile_text, banned_models)
+    if errors:
+        for err in errors:
+            print(f"FAIL: {err}")
+        return 1
+
+    print(f"PASS: {args.doc.name} matches {args.profile.name} and writing rules")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

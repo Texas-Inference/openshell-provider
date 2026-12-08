@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""Validate providers/texas-inference.yaml offline and via openshell CLI."""
+
+from __future__ import annotations
+
+import argparse
+import codecs
+import pathlib
+import posixpath
+import re
+import shutil
+import subprocess
+import sys
+from typing import Any
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+DEFAULT_PROFILE = REPO_ROOT / "providers" / "texas-inference.yaml"
+BANNED_MODELS_FILE = REPO_ROOT / "checks" / "banned-model-names.txt"
+
+FORBIDDEN_SHELL_BASENAMES = {
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "ash",
+    "ksh",
+    "csh",
+    "tcsh",
+    "fish",
+    "busybox",
+    "env",
+}
+
+GLOB_CHARS = set("*?[]{}")
+
+BREAK_CHOICES = (
+    "bad-host",
+    "missing-path",
+    "raw-secret",
+    "hardcoded-ergo",
+    "wildcard-binary",
+)
+
+
+def strip_inline_comment(raw: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(raw):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or raw[idx - 1].isspace():
+                return raw[:idx].rstrip()
+    return raw.strip()
+
+
+def parse_scalar(raw: str) -> Any:
+    val = strip_inline_comment(raw)
+    if len(val) >= 2 and val[0] == val[-1] and val[0] == "'":
+        return val[1:-1].replace("''", "'")
+    if len(val) >= 2 and val[0] == val[-1] and val[0] == '"':
+        inner = val[1:-1]
+        try:
+            return codecs.decode(inner, "unicode_escape")
+        except Exception:
+            return inner
+    if val == "true":
+        return True
+    if val == "false":
+        return False
+    if val.isdigit():
+        return int(val)
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        return [parse_scalar(part) for part in inner.split(",")]
+    return val
+
+
+def set_unique_key(mapping: dict[str, Any], key: str, value: Any, context: str) -> None:
+    if key in mapping:
+        raise ValueError(f"Duplicate YAML key '{key}' in {context}")
+    mapping[key] = value
+
+
+def parse_profile_yaml(text: str) -> dict[str, Any]:
+    """Parse the subset of YAML used by OpenShell provider profiles."""
+    root: dict[str, Any] = {}
+    lines = text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        raw_line = lines[idx]
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent != 0 or ":" not in stripped:
+            raise ValueError(f"Line {idx + 1}: expected top-level mapping key")
+        key, _, rest = stripped.partition(":")
+        key = key.strip()
+        rest = strip_inline_comment(rest)
+        if rest:
+            set_unique_key(root, key, parse_scalar(rest), "root")
+            idx += 1
+            continue
+        idx += 1
+        block_lines: list[tuple[int, str]] = []
+        while idx < len(lines):
+            b_raw = lines[idx]
+            b_stripped = b_raw.strip()
+            if not b_stripped or b_stripped.startswith("#"):
+                idx += 1
+                continue
+            b_indent = len(b_raw) - len(b_raw.lstrip(" "))
+            if b_indent == 0:
+                break
+            block_lines.append((b_indent, b_stripped))
+            idx += 1
+        if not block_lines:
+            set_unique_key(root, key, None, "root")
+            continue
+        first_indent, first_text = block_lines[0]
+        if first_text.startswith("- "):
+            first_item_body = first_text[2:].strip()
+            # Distinguish block list of mappings vs block list of scalars.
+            if ":" in first_item_body and not first_item_body.startswith(("/", "'", '"')):
+                items: list[dict[str, Any]] = []
+                current: dict[str, Any] | None = None
+                nested_list_key: str | None = None
+                for b_indent, b_text in block_lines:
+                    if b_indent == first_indent and b_text.startswith("- "):
+                        if current is not None:
+                            items.append(current)
+                        current = {}
+                        nested_list_key = None
+                        kv = b_text[2:].strip()
+                        if ":" not in kv:
+                            raise ValueError(f"Expected mapping item in {key}: {b_text}")
+                        k, _, v = kv.partition(":")
+                        k = k.strip()
+                        v_clean = strip_inline_comment(v)
+                        if v_clean:
+                            set_unique_key(current, k, parse_scalar(v_clean), f"{key}[{len(items)}]")
+                        else:
+                            set_unique_key(current, k, [], f"{key}[{len(items)}]")
+                            nested_list_key = k
+                    elif b_text.startswith("- ") and current is not None and nested_list_key is not None:
+                        current[nested_list_key].append(parse_scalar(b_text[2:]))
+                    else:
+                        if current is None or ":" not in b_text:
+                            raise ValueError(f"Unexpected indented line in {key}: {b_text}")
+                        k, _, v = b_text.partition(":")
+                        k = k.strip()
+                        v_clean = strip_inline_comment(v)
+                        if v_clean:
+                            set_unique_key(current, k, parse_scalar(v_clean), f"{key}[{len(items)}]")
+                            nested_list_key = None
+                        else:
+                            set_unique_key(current, k, [], f"{key}[{len(items)}]")
+                            nested_list_key = k
+                if current is not None:
+                    items.append(current)
+                set_unique_key(root, key, items, "root")
+            else:
+                scalar_items: list[Any] = []
+                for b_indent, b_text in block_lines:
+                    if b_indent != first_indent or not b_text.startswith("- "):
+                        raise ValueError(f"Expected scalar list item in {key}: {b_text}")
+                    scalar_items.append(parse_scalar(b_text[2:]))
+                set_unique_key(root, key, scalar_items, "root")
+        else:
+            nested: dict[str, Any] = {}
+            nested_list_key = None
+            for b_indent, b_text in block_lines:
+                if b_text.startswith("- ") and nested_list_key is not None:
+                    nested[nested_list_key].append(parse_scalar(b_text[2:]))
+                    continue
+                if ":" not in b_text:
+                    raise ValueError(f"Expected mapping entry in {key}: {b_text}")
+                k, _, v = b_text.partition(":")
+                k = k.strip()
+                v_clean = strip_inline_comment(v)
+                if v_clean:
+                    set_unique_key(nested, k, parse_scalar(v_clean), key)
+                    nested_list_key = None
+                else:
+                    set_unique_key(nested, k, [], key)
+                    nested_list_key = k
+            set_unique_key(root, key, nested, "root")
+    return root
+
+
+def iter_strings(obj: Any) -> list[str]:
+    found: list[str] = []
+    if isinstance(obj, str):
+        found.append(obj)
+    elif isinstance(obj, list):
+        for item in obj:
+            found.extend(iter_strings(item))
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                found.append(k)
+            found.extend(iter_strings(v))
+    return found
+
+
+def load_banned_model_names(path: pathlib.Path) -> list[str]:
+    names: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        item = line.strip()
+        if not item or item.startswith("#"):
+            continue
+        names.append(item)
+    return names
+
+
+def apply_break(text: str, break_name: str) -> str:
+    if break_name == "bad-host":
+        return text.replace("host: api.texasinference.ai", "host: 0.0.0.0", 1)
+    if break_name == "missing-path":
+        return re.sub(r"^\s*path:\s*/v1/\*\*\s*\n", "", text, count=1, flags=re.MULTILINE)
+    if break_name == "raw-secret":
+        return text.replace(
+            "description: Texas Inference API key",
+            "description: ti_sk_live_planted_secret_value",
+            1,
+        )
+    if break_name == "hardcoded-ergo":
+        return text.replace(
+            "description: Texas Inference OpenAI-compatible encrypted inference API",
+            "description: Texas Inference Ergo inference API",
+            1,
+        )
+    if break_name == "wildcard-binary":
+        return text.replace(
+            "binaries: [/usr/bin/curl, /usr/local/bin/curl]",
+            "binaries: [/usr/bin/*]",
+            1,
+        )
+    raise ValueError(f"Unknown --break name: {break_name}")
+
+
+def validate_profile_text(text: str, banned_models: list[str]) -> list[str]:
+    errors: list[str] = []
+
+    if "0.0.0.0" in text:
+        errors.append("profile contains forbidden wildcard bind address 0.0.0.0")
+    if "ti_sk_" in text:
+        errors.append("profile contains raw API key literal matching ti_sk_")
+
+    for model in banned_models:
+        pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(model)}(?![A-Za-z0-9])", re.IGNORECASE)
+        if pattern.search(text):
+            errors.append(f"profile contains banned model name '{model}'")
+
+    try:
+        data = parse_profile_yaml(text)
+    except ValueError as exc:
+        errors.append(f"YAML parse error: {exc}")
+        return errors
+
+    for sval in iter_strings(data):
+        if "ti_sk_" in sval and "profile contains raw API key literal matching ti_sk_" not in errors:
+            errors.append("profile contains decoded raw API key literal matching ti_sk_")
+        if "0.0.0.0" in sval and "profile contains forbidden wildcard bind address 0.0.0.0" not in errors:
+            errors.append("profile contains decoded wildcard bind address 0.0.0.0")
+
+    required_keys = [
+        "id",
+        "display_name",
+        "description",
+        "category",
+        "inference_capable",
+        "credentials",
+        "discovery",
+        "endpoints",
+        "binaries",
+    ]
+    for key in required_keys:
+        if key not in data:
+            errors.append(f"missing required top-level key '{key}'")
+
+    if data.get("id") != "texas-inference":
+        errors.append(f"expected id 'texas-inference', got {data.get('id')!r}")
+    if data.get("category") != "inference":
+        errors.append(f"expected category 'inference', got {data.get('category')!r}")
+    if data.get("inference_capable") is not True:
+        errors.append(f"expected inference_capable true, got {data.get('inference_capable')!r}")
+
+    creds = data.get("credentials")
+    if not isinstance(creds, list) or len(creds) != 1:
+        errors.append("credentials must be a single-item list")
+    else:
+        api_key = creds[0]
+        if api_key.get("name") != "api_key":
+            errors.append(f"expected credentials[0].name 'api_key', got {api_key.get('name')!r}")
+        if api_key.get("env_vars") != ["TEXAS_INFERENCE_API_KEY"]:
+            errors.append(
+                f"expected credentials[0].env_vars ['TEXAS_INFERENCE_API_KEY'], got {api_key.get('env_vars')!r}"
+            )
+        if api_key.get("required") is not True:
+            errors.append(f"expected credentials[0].required true, got {api_key.get('required')!r}")
+        if api_key.get("auth_style") != "bearer":
+            errors.append(f"expected auth_style 'bearer', got {api_key.get('auth_style')!r}")
+        if api_key.get("header_name") != "authorization":
+            errors.append(f"expected header_name 'authorization', got {api_key.get('header_name')!r}")
+
+    discovery = data.get("discovery")
+    if not isinstance(discovery, dict) or discovery.get("credentials") != ["api_key"]:
+        errors.append(f"expected discovery.credentials ['api_key'], got {discovery!r}")
+
+    endpoints = data.get("endpoints")
+    if not isinstance(endpoints, list) or not endpoints:
+        errors.append("endpoints must be a non-empty list")
+    else:
+        for idx, ep in enumerate(endpoints):
+            if ep.get("host") != "api.texasinference.ai":
+                errors.append(f"endpoints[{idx}].host must be 'api.texasinference.ai', got {ep.get('host')!r}")
+            if ep.get("port") != 443:
+                errors.append(f"endpoints[{idx}].port must be 443, got {ep.get('port')!r}")
+            if ep.get("path") != "/v1/**":
+                errors.append(f"endpoints[{idx}].path must be '/v1/**', got {ep.get('path')!r}")
+            if ep.get("protocol") != "rest":
+                errors.append(f"endpoints[{idx}].protocol must be 'rest', got {ep.get('protocol')!r}")
+            if ep.get("access") != "read-write":
+                errors.append(f"endpoints[{idx}].access must be 'read-write', got {ep.get('access')!r}")
+            if ep.get("enforcement") != "enforce":
+                errors.append(
+                    f"endpoints[{idx}].enforcement must be 'enforce', got {ep.get('enforcement')!r}"
+                )
+
+    binaries = data.get("binaries")
+    if not isinstance(binaries, list) or not binaries:
+        errors.append("binaries must be a non-empty list")
+    else:
+        for binary in binaries:
+            if not isinstance(binary, str) or not binary.startswith("/"):
+                errors.append(f"binary path must be absolute, got {binary!r}")
+                continue
+            if any(ch in binary for ch in GLOB_CHARS):
+                errors.append(f"forbidden wildcard or glob in binary path: {binary!r}")
+                continue
+            normalized = posixpath.normpath(binary)
+            if normalized == "/" or posixpath.basename(normalized) in FORBIDDEN_SHELL_BASENAMES:
+                errors.append(f"forbidden shell or root binary path: {binary!r}")
+
+    return errors
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Validate the Texas Inference OpenShell provider profile.")
+    parser.add_argument("--offline", action="store_true", help="Skip openshell CLI lint check.")
+    parser.add_argument("--profile", type=pathlib.Path, default=DEFAULT_PROFILE, help="Path to profile YAML.")
+    parser.add_argument("--break", dest="break_name", choices=BREAK_CHOICES, help="Plant a failure case.")
+    args = parser.parse_args()
+
+    if not args.profile.is_file():
+        print(f"FAIL: profile not found: {args.profile}")
+        return 1
+    if not BANNED_MODELS_FILE.is_file():
+        print(f"FAIL: banned model list not found: {BANNED_MODELS_FILE}")
+        return 1
+
+    text = args.profile.read_text(encoding="utf-8")
+    if args.break_name:
+        text = apply_break(text, args.break_name)
+
+    banned_models = load_banned_model_names(BANNED_MODELS_FILE)
+    errors = validate_profile_text(text, banned_models)
+    if errors:
+        for err in errors:
+            print(f"FAIL: {err}")
+        return 1
+
+    if not args.offline and not args.break_name:
+        openshell_bin = shutil.which("openshell")
+        if not openshell_bin:
+            print("BLOCKED: openshell CLI not found in PATH (pass --offline to run static checks only)")
+            return 1
+        proc = subprocess.run(
+            [openshell_bin, "provider", "profile", "lint", "-f", str(args.profile)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            if "No active gateway" in detail:
+                print(
+                    "BLOCKED: openshell CLI has no active gateway configured "
+                    "(pass --offline for static checks, or select/start a gateway)"
+                )
+                return 1
+            print(f"FAIL: openshell provider profile lint exited {proc.returncode}: {detail}")
+            return 1
+
+    mode = "offline" if args.offline else "online (openshell lint)"
+    print(f"PASS: {args.profile.name} validated ({mode})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
