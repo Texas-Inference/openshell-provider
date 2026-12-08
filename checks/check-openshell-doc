@@ -107,6 +107,7 @@ TRAILING_COMMA_TAG_RE = re.compile(r",\s+(?:not|never|though|however|instead|rat
 
 
 def load_provider_parser():
+    sys.dont_write_bytecode = True
     loader = importlib.machinery.SourceFileLoader("check_openshell_provider", str(PROVIDER_CHECK_PATH))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     if spec is None:
