@@ -55,7 +55,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sk = SigningKey::generate(&mut rand::rngs::OsRng);
         let (_, pk) = X25519HpkeSuite::generate_keypair();
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        let measurement = "dev-local-mock-measurement".to_string();
+        let measurement = "deadbeef000000000000000000000000".to_string();
         let bundle = sign_bundle(
             &sk,
             "dev-self-signed",
@@ -105,6 +105,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             bundle,
         )
     };
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    policy
+        .verify(&bundle, now)
+        .map_err(|e| format!("startup attestation bundle failed policy verification: {e}"))?;
 
     let middleware = Arc::new(ConfidentialMiddleware::new(policy, bundle));
     eprintln!(
