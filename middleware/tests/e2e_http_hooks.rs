@@ -28,7 +28,7 @@ use openshell_confidential_middleware::proto::middleware::v1::{
     MiddlewareDescribeRequest, RequestContext, SupervisorMiddlewarePhase, ValidateConfigRequest,
 };
 use openshell_confidential_middleware::service::{
-    ConfidentialMiddleware, HTTP_HOOKS_CAPABILITY, INNER_CONTENT_TYPE_HEADER,
+    ConfidentialMiddleware, CONTRACT_CAPABILITY, HTTP_HOOKS_CAPABILITY, INNER_CONTENT_TYPE_HEADER,
     MAX_GRPC_MESSAGE_BYTES,
 };
 use tokio::net::TcpListener;
@@ -36,11 +36,12 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tokio_stream::StreamExt;
 use tonic::transport::Server;
+use zeroize::Zeroizing;
 
 struct TestHarness {
     addr: SocketAddr,
     middleware: Arc<ConfidentialMiddleware>,
-    worker_hpke_sk: [u8; 32],
+    worker_hpke_sk: Zeroizing<[u8; 32]>,
     worker_hpke_pk: [u8; 32],
     attest_sk: SigningKey,
 }
@@ -136,8 +137,60 @@ fn req_preflight(request_id: &str) -> HttpRequestHookEvent {
     }
 }
 
+async fn seal_via_hook(
+    hooks: &mut HttpHooksClient<tonic::transport::Channel>,
+    request_id: &str,
+    body: &[u8],
+) -> Vec<u8> {
+    let (req_tx, req_rx) = mpsc::channel(4);
+    let mut req_stream = hooks
+        .evaluate_http_request_hook(ReceiverStream::new(req_rx))
+        .await
+        .unwrap()
+        .into_inner();
+    req_tx.send(req_preflight(request_id)).await.unwrap();
+    let preflight_reply = req_stream.next().await.unwrap().unwrap();
+    assert!(matches!(
+        preflight_reply.result,
+        Some(ReqResult::PreflightResult(_))
+    ));
+    req_tx
+        .send(HttpRequestHookEvent {
+            event: Some(ReqEvent::Begin(HttpBegin::default())),
+        })
+        .await
+        .unwrap();
+    req_tx
+        .send(HttpRequestHookEvent {
+            event: Some(ReqEvent::WholeBody(HttpWholeBody {
+                data: body.to_vec(),
+                trailers: Vec::new(),
+            })),
+        })
+        .await
+        .unwrap();
+    drop(req_tx);
+
+    match req_stream.next().await.unwrap().unwrap().result {
+        Some(ReqResult::WholeBodyResult(res)) => {
+            assert!(res.header_mutations.iter().any(|m| {
+                matches!(
+                    &m.operation,
+                    Some(HeaderOp::Write(w))
+                        if w.name == "content-type" && w.value == HPKE_CONTENT_TYPE
+                )
+            }));
+            match res.body {
+                Some(WholeBodyDecision::Replacement(bytes)) => bytes,
+                other => panic!("expected replacement body, got {other:?}"),
+            }
+        }
+        other => panic!("expected WholeBodyResult, got {other:?}"),
+    }
+}
+
 #[tokio::test]
-async fn describe_advertises_http_hooks_and_rejects_legacy_gateway() {
+async fn describe_advertises_contract_and_rejects_legacy_gateway() {
     let h = spawn_harness().await;
     let endpoint = format!("http://{}", h.addr);
     let mut client = SupervisorMiddlewareClient::connect(endpoint).await.unwrap();
@@ -148,17 +201,22 @@ async fn describe_advertises_http_hooks_and_rejects_legacy_gateway() {
                 protocol_version: Some(ProtocolVersion { major: 1, minor: 0 }),
                 implementation_name: "openshell-gateway".into(),
                 implementation_version: "0.1.11".into(),
-                supported_capabilities: vec![HTTP_HOOKS_CAPABILITY.into()],
-                required_capabilities: Vec::new(),
+                supported_capabilities: vec![
+                    CONTRACT_CAPABILITY.into(),
+                    HTTP_HOOKS_CAPABILITY.into(),
+                ],
+                required_capabilities: vec![CONTRACT_CAPABILITY.into()],
             }),
         })
         .await
         .unwrap()
         .into_inner();
     assert_eq!(ok_manifest.bindings.len(), 2);
-    assert!(ok_manifest
-        .extension
-        .unwrap()
+    let ext = ok_manifest.extension.unwrap();
+    assert!(ext
+        .supported_capabilities
+        .contains(&CONTRACT_CAPABILITY.to_string()));
+    assert!(ext
         .required_capabilities
         .contains(&HTTP_HOOKS_CAPABILITY.to_string()));
 
@@ -175,6 +233,12 @@ async fn describe_advertises_http_hooks_and_rejects_legacy_gateway() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+    let missing_gw = client
+        .describe(MiddlewareDescribeRequest { gateway: None })
+        .await
+        .unwrap_err();
+    assert_eq!(missing_gw.code(), tonic::Code::FailedPrecondition);
 
     let bad_cfg = client
         .validate_config(ValidateConfigRequest {
@@ -202,70 +266,19 @@ async fn e2e_whole_body_request_and_response_roundtrip() {
     let endpoint = format!("http://{}", h.addr);
     let mut hooks = HttpHooksClient::connect(endpoint).await.unwrap();
 
-    // 1. Drive EvaluateHttpRequestHook (PRE_CREDENTIALS).
-    let (req_tx, req_rx) = mpsc::channel(4);
-    let mut req_stream = hooks
-        .evaluate_http_request_hook(ReceiverStream::new(req_rx))
-        .await
-        .unwrap()
-        .into_inner();
-
     let plaintext_prompt = br#"{"messages":[{"role":"user","content":"top secret prompt"}]}"#;
-    req_tx.send(req_preflight("req-whole-1")).await.unwrap();
-    let preflight_reply = req_stream.next().await.unwrap().unwrap();
-    assert!(matches!(
-        preflight_reply.result,
-        Some(ReqResult::PreflightResult(_))
-    ));
-
-    req_tx
-        .send(HttpRequestHookEvent {
-            event: Some(ReqEvent::Begin(HttpBegin::default())),
-        })
-        .await
-        .unwrap();
-    req_tx
-        .send(HttpRequestHookEvent {
-            event: Some(ReqEvent::WholeBody(HttpWholeBody {
-                data: plaintext_prompt.to_vec(),
-                trailers: Vec::new(),
-            })),
-        })
-        .await
-        .unwrap();
-    drop(req_tx);
-
-    let body_reply = req_stream.next().await.unwrap().unwrap();
-    let sealed = match body_reply.result {
-        Some(ReqResult::WholeBodyResult(res)) => {
-            let has_hpke_ct = res.header_mutations.iter().any(|m| {
-                matches!(
-                    &m.operation,
-                    Some(HeaderOp::Write(w))
-                        if w.name == "content-type" && w.value == HPKE_CONTENT_TYPE
-                )
-            });
-            assert!(has_hpke_ct);
-            match res.body {
-                Some(WholeBodyDecision::Replacement(bytes)) => bytes,
-                other => panic!("expected replacement body, got {other:?}"),
-            }
-        }
-        other => panic!("expected WholeBodyResult, got {other:?}"),
-    };
+    let sealed = seal_via_hook(&mut hooks, "req-whole-1", plaintext_prompt).await;
     assert!(!String::from_utf8_lossy(&sealed).contains("top secret prompt"));
 
-    // 2. Mock attested HPKE worker opens request and encrypts JSON response.
     let aad = build_request_aad("POST", "/v1/chat/completions", "req-whole-1");
     let (resp_key, opened_body) = X25519HpkeSuite
-        .open_request(&h.worker_hpke_sk, &aad, &sealed)
+        .open_request(&h.worker_hpke_sk[..], &aad, &sealed)
         .unwrap();
     assert_eq!(opened_body, plaintext_prompt);
 
     let plaintext_reply = br#"{"choices":[{"message":{"content":"confidential reply"}}]}"#;
     let encrypted_reply = encrypt_response_whole(&resp_key, "req-whole-1", plaintext_reply).unwrap();
 
-    // 3. Drive EvaluateHttpResponseHook (PRE_RETURN, WHOLE_BODY).
     let (resp_tx, resp_rx) = mpsc::channel(4);
     let mut resp_stream = hooks
         .evaluate_http_response_hook(ReceiverStream::new(resp_rx))
@@ -296,10 +309,8 @@ async fn e2e_whole_body_request_and_response_roundtrip() {
         })
         .await
         .unwrap();
-
-    let resp_preflight = resp_stream.next().await.unwrap().unwrap();
     assert!(matches!(
-        resp_preflight.result,
+        resp_stream.next().await.unwrap().unwrap().result,
         Some(RespResult::PreflightResult(_))
     ));
 
@@ -320,8 +331,7 @@ async fn e2e_whole_body_request_and_response_roundtrip() {
         .unwrap();
     drop(resp_tx);
 
-    let decrypted_reply = resp_stream.next().await.unwrap().unwrap();
-    match decrypted_reply.result {
+    match resp_stream.next().await.unwrap().unwrap().result {
         Some(RespResult::WholeBodyResult(res)) => match res.body {
             Some(WholeBodyDecision::Replacement(bytes)) => assert_eq!(bytes, plaintext_reply),
             other => panic!("expected replacement, got {other:?}"),
@@ -331,41 +341,15 @@ async fn e2e_whole_body_request_and_response_roundtrip() {
 }
 
 #[tokio::test]
-async fn e2e_duplex_streaming_sse_decryption() {
+async fn e2e_duplex_streaming_sse_decryption_respects_max_chunk_bytes() {
     let h = spawn_harness().await;
     let endpoint = format!("http://{}", h.addr);
     let mut hooks = HttpHooksClient::connect(endpoint).await.unwrap();
 
-    // Seal request to establish session key for req-sse-1.
-    let (req_tx, req_rx) = mpsc::channel(4);
-    let mut req_stream = hooks
-        .evaluate_http_request_hook(ReceiverStream::new(req_rx))
-        .await
-        .unwrap()
-        .into_inner();
-    req_tx.send(req_preflight("req-sse-1")).await.unwrap();
-    let _ = req_stream.next().await.unwrap().unwrap();
-    req_tx
-        .send(HttpRequestHookEvent {
-            event: Some(ReqEvent::WholeBody(HttpWholeBody {
-                data: br#"{"stream":true}"#.to_vec(),
-                trailers: Vec::new(),
-            })),
-        })
-        .await
-        .unwrap();
-    drop(req_tx);
-    let sealed = match req_stream.next().await.unwrap().unwrap().result {
-        Some(ReqResult::WholeBodyResult(res)) => match res.body {
-            Some(WholeBodyDecision::Replacement(b)) => b,
-            _ => unreachable!(),
-        },
-        _ => unreachable!(),
-    };
-
+    let sealed = seal_via_hook(&mut hooks, "req-sse-1", br#"{"stream":true}"#).await;
     let aad = build_request_aad("POST", "/v1/chat/completions", "req-sse-1");
     let (resp_key, _) = X25519HpkeSuite
-        .open_request(&h.worker_hpke_sk, &aad, &sealed)
+        .open_request(&h.worker_hpke_sk[..], &aad, &sealed)
         .unwrap();
 
     let mut enc = FrameStreamEncryptor::new(&resp_key, "req-sse-1");
@@ -374,7 +358,6 @@ async fn e2e_duplex_streaming_sse_decryption() {
     wire.extend_from_slice(&enc.encrypt_frame(b"data: {\"delta\":\" world\"}\n\n", false).unwrap());
     wire.extend_from_slice(&enc.encrypt_frame(b"data: [DONE]\n\n", true).unwrap());
 
-    // Drive DUPLEX response hook with small 7-byte transport chunks.
     let (resp_tx, resp_rx) = mpsc::channel(32);
     let mut resp_stream = hooks
         .evaluate_http_response_hook(ReceiverStream::new(resp_rx))
@@ -400,12 +383,24 @@ async fn e2e_duplex_streaming_sse_decryption() {
                     ..Default::default()
                 }),
                 permitted_body_modes: vec![HttpBodyMode::Duplex as i32],
+                limits: Some(HttpBodyLimits {
+                    max_chunk_bytes: 12,
+                    max_whole_body_bytes: 4 * 1024 * 1024,
+                    max_output_body_bytes: None,
+                    ..Default::default()
+                }),
                 ..Default::default()
             })),
         })
         .await
         .unwrap();
     let _ = resp_stream.next().await.unwrap().unwrap();
+    resp_tx
+        .send(HttpResponseHookEvent {
+            event: Some(RespEvent::Begin(HttpBegin::default())),
+        })
+        .await
+        .unwrap();
 
     for piece in wire.chunks(7) {
         resp_tx
@@ -440,7 +435,10 @@ async fn e2e_duplex_streaming_sse_decryption() {
                     )
                 }));
             }
-            Some(RespResult::OutputChunk(chunk)) => recovered.extend_from_slice(&chunk.data),
+            Some(RespResult::OutputChunk(chunk)) => {
+                assert!(chunk.data.len() <= 12);
+                recovered.extend_from_slice(&chunk.data);
+            }
             Some(RespResult::Finish(_)) => saw_finish = true,
             other => panic!("unexpected duplex event: {other:?}"),
         }
@@ -453,12 +451,12 @@ async fn e2e_duplex_streaming_sse_decryption() {
 }
 
 #[tokio::test]
-async fn e2e_fail_closed_on_expired_attestation_and_tampered_response() {
+async fn e2e_fail_closed_on_expired_attestation_tampering_truncation_and_unknown_session() {
     let h = spawn_harness().await;
     let endpoint = format!("http://{}", h.addr);
     let mut hooks = HttpHooksClient::connect(endpoint).await.unwrap();
 
-    // 1. Replace attestation with an expired bundle -> request hook must deny fail-closed.
+    // 1. Expired attestation -> Deny(attestation_failed).
     let expired = sign_bundle(
         &h.attest_sk,
         "nvidia-nras-mock",
@@ -478,19 +476,47 @@ async fn e2e_fail_closed_on_expired_attestation_and_tampered_response() {
         .into_inner();
     req_tx.send(req_preflight("req-expired")).await.unwrap();
     drop(req_tx);
-
-    let deny_reply = req_stream.next().await.unwrap().unwrap();
-    match deny_reply.result {
+    match req_stream.next().await.unwrap().unwrap().result {
         Some(ReqResult::Deny(denial)) => {
-            assert_eq!(
-                denial.diagnostics.unwrap().reason_code,
-                "attestation_failed"
-            );
+            assert_eq!(denial.diagnostics.unwrap().reason_code, "attestation_failed");
         }
         other => panic!("expected Deny(attestation_failed), got {other:?}"),
     }
 
-    // 2. Restore valid bundle, seal request, then tamper response ciphertext -> must block_delivery.
+    // 2. Unknown request_id on response hook -> BlockDelivery(missing_session_key).
+    let (resp_tx, resp_rx) = mpsc::channel(2);
+    let mut resp_stream = hooks
+        .evaluate_http_response_hook(ReceiverStream::new(resp_rx))
+        .await
+        .unwrap()
+        .into_inner();
+    resp_tx
+        .send(HttpResponseHookEvent {
+            event: Some(RespEvent::Preflight(HttpResponseHookPreflight {
+                response: Some(HttpResponsePreflightHead {
+                    status_code: 200,
+                    ..Default::default()
+                }),
+                phase: SupervisorMiddlewarePhase::PreReturn as i32,
+                context: Some(RequestContext {
+                    request_id: "unknown-id".into(),
+                    ..Default::default()
+                }),
+                permitted_body_modes: vec![HttpBodyMode::WholeBody as i32],
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    drop(resp_tx);
+    match resp_stream.next().await.unwrap().unwrap().result {
+        Some(RespResult::BlockDelivery(denial)) => {
+            assert_eq!(denial.diagnostics.unwrap().reason_code, "missing_session_key");
+        }
+        other => panic!("expected BlockDelivery(missing_session_key), got {other:?}"),
+    }
+
+    // 3. Restore valid bundle, tamper response ciphertext -> BlockDelivery(decryption_failed).
     let valid = sign_bundle(
         &h.attest_sk,
         "nvidia-nras-mock",
@@ -502,34 +528,10 @@ async fn e2e_fail_closed_on_expired_attestation_and_tampered_response() {
     );
     h.middleware.update_bundle(valid);
 
-    let (req_tx, req_rx) = mpsc::channel(4);
-    let mut req_stream = hooks
-        .evaluate_http_request_hook(ReceiverStream::new(req_rx))
-        .await
-        .unwrap()
-        .into_inner();
-    req_tx.send(req_preflight("req-tamper")).await.unwrap();
-    let _ = req_stream.next().await.unwrap().unwrap();
-    req_tx
-        .send(HttpRequestHookEvent {
-            event: Some(ReqEvent::WholeBody(HttpWholeBody {
-                data: b"{\"messages\":[]}".to_vec(),
-                trailers: Vec::new(),
-            })),
-        })
-        .await
-        .unwrap();
-    drop(req_tx);
-    let sealed = match req_stream.next().await.unwrap().unwrap().result {
-        Some(ReqResult::WholeBodyResult(res)) => match res.body {
-            Some(WholeBodyDecision::Replacement(b)) => b,
-            _ => unreachable!(),
-        },
-        _ => unreachable!(),
-    };
+    let sealed = seal_via_hook(&mut hooks, "req-tamper", b"{\"messages\":[]}").await;
     let aad = build_request_aad("POST", "/v1/chat/completions", "req-tamper");
     let (resp_key, _) = X25519HpkeSuite
-        .open_request(&h.worker_hpke_sk, &aad, &sealed)
+        .open_request(&h.worker_hpke_sk[..], &aad, &sealed)
         .unwrap();
     let mut encrypted = encrypt_response_whole(&resp_key, "req-tamper", b"{\"ok\":true}").unwrap();
     let last = encrypted.len() - 1;
@@ -562,6 +564,12 @@ async fn e2e_fail_closed_on_expired_attestation_and_tampered_response() {
     let _ = resp_stream.next().await.unwrap().unwrap();
     resp_tx
         .send(HttpResponseHookEvent {
+            event: Some(RespEvent::Begin(HttpBegin::default())),
+        })
+        .await
+        .unwrap();
+    resp_tx
+        .send(HttpResponseHookEvent {
             event: Some(RespEvent::WholeBody(HttpWholeBody {
                 data: encrypted,
                 trailers: Vec::new(),
@@ -570,12 +578,67 @@ async fn e2e_fail_closed_on_expired_attestation_and_tampered_response() {
         .await
         .unwrap();
     drop(resp_tx);
-
-    let block_reply = resp_stream.next().await.unwrap().unwrap();
-    match block_reply.result {
+    match resp_stream.next().await.unwrap().unwrap().result {
         Some(RespResult::BlockDelivery(denial)) => {
             assert_eq!(denial.diagnostics.unwrap().reason_code, "decryption_failed");
         }
         other => panic!("expected BlockDelivery(decryption_failed), got {other:?}"),
     }
+
+    // 4. Truncated DUPLEX stream (EOF before InputEnd) -> BlockDelivery(decryption_failed).
+    let sealed_trunc = seal_via_hook(&mut hooks, "req-trunc", b"{\"stream\":true}").await;
+    let aad_trunc = build_request_aad("POST", "/v1/chat/completions", "req-trunc");
+    let (resp_key_trunc, _) = X25519HpkeSuite
+        .open_request(&h.worker_hpke_sk[..], &aad_trunc, &sealed_trunc)
+        .unwrap();
+    let mut enc = FrameStreamEncryptor::new(&resp_key_trunc, "req-trunc");
+    let f0 = enc.encrypt_frame(b"data: partial\n\n", false).unwrap();
+
+    let (resp_tx, resp_rx) = mpsc::channel(4);
+    let mut resp_stream = hooks
+        .evaluate_http_response_hook(ReceiverStream::new(resp_rx))
+        .await
+        .unwrap()
+        .into_inner();
+    resp_tx
+        .send(HttpResponseHookEvent {
+            event: Some(RespEvent::Preflight(HttpResponseHookPreflight {
+                response: Some(HttpResponsePreflightHead {
+                    status_code: 200,
+                    ..Default::default()
+                }),
+                phase: SupervisorMiddlewarePhase::PreReturn as i32,
+                context: Some(RequestContext {
+                    request_id: "req-trunc".into(),
+                    ..Default::default()
+                }),
+                permitted_body_modes: vec![HttpBodyMode::Duplex as i32],
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let _ = resp_stream.next().await.unwrap().unwrap();
+    resp_tx
+        .send(HttpResponseHookEvent {
+            event: Some(RespEvent::Begin(HttpBegin::default())),
+        })
+        .await
+        .unwrap();
+    resp_tx
+        .send(HttpResponseHookEvent {
+            event: Some(RespEvent::InputChunk(HttpInputChunk { data: f0 })),
+        })
+        .await
+        .unwrap();
+    drop(resp_tx);
+
+    let mut saw_block = false;
+    while let Some(item) = resp_stream.next().await {
+        if let Some(RespResult::BlockDelivery(denial)) = item.unwrap().result {
+            assert_eq!(denial.diagnostics.unwrap().reason_code, "decryption_failed");
+            saw_block = true;
+        }
+    }
+    assert!(saw_block, "truncated DUPLEX stream must emit BlockDelivery");
 }

@@ -57,6 +57,9 @@ Run the local checks from the repository root:
 # Documentation sync and writing check
 ./checks/check-openshell-doc
 
+# Phase 2 RFC 0009 confidential inference middleware tests and clippy
+./checks/check-middleware
+
 # Live sandbox smoke test (requires openshell CLI and TEXAS_INFERENCE_API_KEY)
 ./checks/check-openshell-smoke --model <active-model-id>
 ```

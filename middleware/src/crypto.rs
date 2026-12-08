@@ -1,5 +1,7 @@
 //! IETF RFC 9180 HPKE request sealing and framed ChaCha20Poly1305 response streaming.
 
+use std::fmt;
+
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -12,12 +14,14 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 pub const HPKE_CONTENT_TYPE: &str = "application/vnd.openshell.hpke+json";
 pub const HPKE_SUITE_ID: &str = "hpke-x25519-hkdf-sha256-chacha20poly1305";
 const HPKE_INFO: &[u8] = b"openshell-confidential-inference-v1";
 const FRAME_HEADER_LEN: usize = 4 + 1 + 8;
 const MAX_FRAME_CIPHERTEXT_LEN: usize = 4 * 1024 * 1024;
+const MAX_BUFFER_BYTES: usize = FRAME_HEADER_LEN + MAX_FRAME_CIPHERTEXT_LEN + 64 * 1024;
 const FLAG_FINAL: u8 = 0x01;
 
 #[derive(Debug, Error)]
@@ -30,11 +34,13 @@ pub enum CryptoError {
     Encoding(String),
     #[error("stream frame sequence mismatch (expected {expected}, got {got})")]
     SequenceMismatch { expected: u64, got: u64 },
+    #[error("stream sequence counter overflow")]
+    SequenceOverflow,
     #[error("stream received data after final frame")]
     TrailingDataAfterFinal,
     #[error("stream ended without final authenticated frame")]
     TruncatedStream,
-    #[error("frame length exceeds limit ({0} bytes)")]
+    #[error("frame or buffer length exceeds limit ({0} bytes)")]
     FrameTooLarge(usize),
 }
 
@@ -47,39 +53,48 @@ pub struct EncryptedRequestEnvelope {
     pub ct_b64: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct InnerRequestPayload {
     response_key_b64: String,
     body_b64: String,
 }
 
-/// Clean KEM suite boundary so CFRG X-Wing (RFC-11) can drop in beside RFC 9180 X25519.
+impl fmt::Debug for InnerRequestPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InnerRequestPayload")
+            .field("response_key_b64", &"<redacted>")
+            .field("body_b64_len", &self.body_b64.len())
+            .finish()
+    }
+}
+
+/// Clean KEM suite boundary so CFRG X-Wing (RFC-11, 1216-byte pubkeys) can drop in beside X25519.
 pub trait KemSuite: Send + Sync {
     fn suite_id(&self) -> &'static str;
     fn seal_request(
         &self,
-        recipient_pubkey: &[u8; 32],
+        recipient_pubkey: &[u8],
         aad: &[u8],
         plaintext_body: &[u8],
-    ) -> Result<([u8; 32], Vec<u8>), CryptoError>;
+    ) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>), CryptoError>;
     fn open_request(
         &self,
-        recipient_privkey: &[u8; 32],
+        recipient_privkey: &[u8],
         aad: &[u8],
         envelope_bytes: &[u8],
-    ) -> Result<([u8; 32], Vec<u8>), CryptoError>;
+    ) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>), CryptoError>;
 }
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct X25519HpkeSuite;
 
 impl X25519HpkeSuite {
-    pub fn generate_keypair() -> ([u8; 32], [u8; 32]) {
+    pub fn generate_keypair() -> (Zeroizing<[u8; 32]>, [u8; 32]) {
         let mut rng = OsRng;
         let (sk, pk) = X25519HkdfSha256::gen_keypair(&mut rng);
         let sk_bytes: [u8; 32] = sk.to_bytes().as_slice().try_into().expect("x25519 sk len");
         let pk_bytes: [u8; 32] = pk.to_bytes().as_slice().try_into().expect("x25519 pk len");
-        (sk_bytes, pk_bytes)
+        (Zeroizing::new(sk_bytes), pk_bytes)
     }
 }
 
@@ -90,20 +105,27 @@ impl KemSuite for X25519HpkeSuite {
 
     fn seal_request(
         &self,
-        recipient_pubkey: &[u8; 32],
+        recipient_pubkey: &[u8],
         aad: &[u8],
         plaintext_body: &[u8],
-    ) -> Result<([u8; 32], Vec<u8>), CryptoError> {
+    ) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>), CryptoError> {
+        if recipient_pubkey.len() != 32 {
+            return Err(CryptoError::Encoding(format!(
+                "X25519 recipient public key must be 32 bytes, got {}",
+                recipient_pubkey.len()
+            )));
+        }
         let mut rng = OsRng;
-        let mut response_key = [0u8; 32];
-        rng.fill_bytes(&mut response_key);
+        let mut response_key = Zeroizing::new([0u8; 32]);
+        rng.fill_bytes(&mut *response_key);
 
         let inner = InnerRequestPayload {
-            response_key_b64: B64.encode(response_key),
+            response_key_b64: B64.encode(*response_key),
             body_b64: B64.encode(plaintext_body),
         };
-        let inner_bytes =
-            serde_json::to_vec(&inner).map_err(|e| CryptoError::Encoding(e.to_string()))?;
+        let inner_bytes = Zeroizing::new(
+            serde_json::to_vec(&inner).map_err(|e| CryptoError::Encoding(e.to_string()))?,
+        );
 
         let pk = <X25519HkdfSha256 as Kem>::PublicKey::from_bytes(recipient_pubkey)
             .map_err(|e| CryptoError::Hpke(format!("{e:?}")))?;
@@ -131,10 +153,16 @@ impl KemSuite for X25519HpkeSuite {
 
     fn open_request(
         &self,
-        recipient_privkey: &[u8; 32],
+        recipient_privkey: &[u8],
         aad: &[u8],
         envelope_bytes: &[u8],
-    ) -> Result<([u8; 32], Vec<u8>), CryptoError> {
+    ) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>), CryptoError> {
+        if recipient_privkey.len() != 32 {
+            return Err(CryptoError::Encoding(format!(
+                "X25519 recipient private key must be 32 bytes, got {}",
+                recipient_privkey.len()
+            )));
+        }
         let envelope: EncryptedRequestEnvelope = serde_json::from_slice(envelope_bytes)
             .map_err(|e| CryptoError::Encoding(e.to_string()))?;
         if envelope.version != 1 || envelope.suite != self.suite_id() {
@@ -156,33 +184,47 @@ impl KemSuite for X25519HpkeSuite {
         let encapped_key = <X25519HkdfSha256 as Kem>::EncappedKey::from_bytes(&enc_bytes)
             .map_err(|e| CryptoError::Hpke(format!("{e:?}")))?;
 
-        let inner_bytes = hpke::single_shot_open::<HpkeAead, HkdfSha256, X25519HkdfSha256>(
-            &OpModeR::Base,
-            &sk,
-            &encapped_key,
-            HPKE_INFO,
-            &ct_bytes,
-            aad,
-        )
-        .map_err(|e| CryptoError::Hpke(format!("{e:?}")))?;
+        let inner_bytes = Zeroizing::new(
+            hpke::single_shot_open::<HpkeAead, HkdfSha256, X25519HkdfSha256>(
+                &OpModeR::Base,
+                &sk,
+                &encapped_key,
+                HPKE_INFO,
+                &ct_bytes,
+                aad,
+            )
+            .map_err(|e| CryptoError::Hpke(format!("{e:?}")))?,
+        );
 
         let inner: InnerRequestPayload = serde_json::from_slice(&inner_bytes)
             .map_err(|e| CryptoError::Encoding(e.to_string()))?;
-        let key_vec = B64
-            .decode(&inner.response_key_b64)
-            .map_err(|e| CryptoError::Encoding(e.to_string()))?;
+        let key_vec = Zeroizing::new(
+            B64.decode(&inner.response_key_b64)
+                .map_err(|e| CryptoError::Encoding(e.to_string()))?,
+        );
         let response_key: [u8; 32] = key_vec
+            .as_slice()
             .try_into()
             .map_err(|_| CryptoError::Encoding("response key must be 32 bytes".into()))?;
         let body = B64
             .decode(&inner.body_b64)
             .map_err(|e| CryptoError::Encoding(e.to_string()))?;
-        Ok((response_key, body))
+        Ok((Zeroizing::new(response_key), body))
     }
 }
 
+fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
 pub fn build_request_aad(method: &str, path: &str, request_id: &str) -> Vec<u8> {
-    format!("req|{method}|{path}|{request_id}").into_bytes()
+    let mut out = Vec::with_capacity(24 + method.len() + path.len() + request_id.len());
+    out.extend_from_slice(b"req-v1");
+    push_len_prefixed(&mut out, method.as_bytes());
+    push_len_prefixed(&mut out, path.as_bytes());
+    push_len_prefixed(&mut out, request_id.as_bytes());
+    out
 }
 
 fn frame_nonce(seq: u64) -> [u8; 12] {
@@ -192,7 +234,12 @@ fn frame_nonce(seq: u64) -> [u8; 12] {
 }
 
 fn frame_aad(request_id: &str, seq: u64, is_final: bool) -> Vec<u8> {
-    format!("resp|{request_id}|{seq}|{}", u8::from(is_final)).into_bytes()
+    let mut out = Vec::with_capacity(20 + request_id.len());
+    out.extend_from_slice(b"resp-v1");
+    push_len_prefixed(&mut out, request_id.as_bytes());
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.push(u8::from(is_final));
+    out
 }
 
 /// Encrypts one or more response chunks into authenticated, ordered binary frames.
@@ -244,7 +291,10 @@ impl FrameStreamEncryptor {
         frame.extend_from_slice(&seq.to_be_bytes());
         frame.extend_from_slice(&ct);
 
-        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq = self
+            .next_seq
+            .checked_add(1)
+            .ok_or(CryptoError::SequenceOverflow)?;
         if is_final {
             self.finished = true;
         }
@@ -276,6 +326,14 @@ impl FrameStreamDecryptor {
         if self.saw_final && !bytes.is_empty() {
             return Err(CryptoError::TrailingDataAfterFinal);
         }
+        let new_len = self
+            .buf
+            .len()
+            .checked_add(bytes.len())
+            .ok_or(CryptoError::FrameTooLarge(usize::MAX))?;
+        if new_len > MAX_BUFFER_BYTES {
+            return Err(CryptoError::FrameTooLarge(new_len));
+        }
         self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
 
@@ -296,17 +354,19 @@ impl FrameStreamDecryptor {
                 return Err(CryptoError::Encoding(format!("unknown frame flags: {flags}")));
             }
             let is_final = (flags & FLAG_FINAL) != 0;
-            let seq = u64::from_be_bytes(self.buf[5..13].try_into().unwrap());
-            if seq != self.expected_seq {
+            let wire_seq = u64::from_be_bytes(self.buf[5..13].try_into().unwrap());
+            if wire_seq != self.expected_seq {
                 return Err(CryptoError::SequenceMismatch {
                     expected: self.expected_seq,
-                    got: seq,
+                    got: wire_seq,
                 });
             }
 
+            // Always bind nonce and AAD to the local expected_seq, never untrusted wire_seq.
+            let expected = self.expected_seq;
             let ct = &self.buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + ct_len];
-            let nonce_bytes = frame_nonce(seq);
-            let aad = frame_aad(&self.request_id, seq, is_final);
+            let nonce_bytes = frame_nonce(expected);
+            let aad = frame_aad(&self.request_id, expected, is_final);
             let pt = self
                 .cipher
                 .decrypt(
@@ -316,7 +376,10 @@ impl FrameStreamDecryptor {
                 .map_err(|_| CryptoError::Aead)?;
 
             self.buf.drain(0..FRAME_HEADER_LEN + ct_len);
-            self.expected_seq = self.expected_seq.saturating_add(1);
+            self.expected_seq = self
+                .expected_seq
+                .checked_add(1)
+                .ok_or(CryptoError::SequenceOverflow)?;
             if is_final {
                 self.saw_final = true;
             }
@@ -368,15 +431,61 @@ mod tests {
         let aad = build_request_aad("POST", "/v1/chat/completions", "req-1");
         let plaintext = br#"{"messages":[{"role":"user","content":"secret prompt"}]}"#;
 
-        let (resp_key, wire) = suite.seal_request(&pk, &aad, plaintext).unwrap();
+        let (resp_key, wire) = suite.seal_request(&pk[..], &aad, plaintext).unwrap();
         assert!(!String::from_utf8_lossy(&wire).contains("secret prompt"));
 
-        let (opened_key, opened_body) = suite.open_request(&sk, &aad, &wire).unwrap();
-        assert_eq!(opened_key, resp_key);
+        let (opened_key, opened_body) = suite.open_request(&sk[..], &aad, &wire).unwrap();
+        assert_eq!(*opened_key, *resp_key);
         assert_eq!(opened_body, plaintext);
 
         let wrong_aad = build_request_aad("POST", "/v1/chat/completions", "req-2");
-        assert!(suite.open_request(&sk, &wrong_aad, &wire).is_err());
+        assert!(suite.open_request(&sk[..], &wrong_aad, &wire).is_err());
+    }
+
+    #[test]
+    fn tampered_hpke_and_response_ciphertext_fail() {
+        let (sk, pk) = X25519HpkeSuite::generate_keypair();
+        let suite = X25519HpkeSuite;
+        let aad = build_request_aad("POST", "/v1/chat/completions", "req-tamper-unit");
+        let (resp_key, wire) = suite.seal_request(&pk[..], &aad, b"{\"ok\":1}").unwrap();
+
+        let mut env: EncryptedRequestEnvelope = serde_json::from_slice(&wire).unwrap();
+        let mut ct = B64.decode(&env.ct_b64).unwrap();
+        let last = ct.len() - 1;
+        ct[last] ^= 0x80;
+        env.ct_b64 = B64.encode(ct);
+        let tampered_wire = serde_json::to_vec(&env).unwrap();
+        assert!(suite.open_request(&sk[..], &aad, &tampered_wire).is_err());
+
+        let mut resp_wire =
+            encrypt_response_whole(&resp_key, "req-tamper-unit", b"{\"reply\":\"hi\"}").unwrap();
+        let rlast = resp_wire.len() - 1;
+        resp_wire[rlast] ^= 0x01;
+        assert!(decrypt_response_whole(&resp_key, "req-tamper-unit", &resp_wire).is_err());
+    }
+
+    #[test]
+    fn trailing_data_and_oversized_frame_fail() {
+        let key = [3u8; 32];
+        let mut enc = FrameStreamEncryptor::new(&key, "req-bounds");
+        let mut wire = enc.encrypt_frame(b"done", true).unwrap();
+        wire.extend_from_slice(b"extra");
+
+        let mut dec = FrameStreamDecryptor::new(&key, "req-bounds");
+        assert!(matches!(
+            dec.push(&wire),
+            Err(CryptoError::TrailingDataAfterFinal)
+        ));
+
+        let mut dec_big = FrameStreamDecryptor::new(&key, "req-bounds");
+        let mut fake_hdr = Vec::new();
+        fake_hdr.extend_from_slice(&((MAX_FRAME_CIPHERTEXT_LEN as u32) + 1).to_be_bytes());
+        fake_hdr.push(FLAG_FINAL);
+        fake_hdr.extend_from_slice(&0u64.to_be_bytes());
+        assert!(matches!(
+            dec_big.push(&fake_hdr),
+            Err(CryptoError::FrameTooLarge(_))
+        ));
     }
 
     #[test]

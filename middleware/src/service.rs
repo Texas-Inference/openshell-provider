@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status};
+use zeroize::Zeroizing;
 
 use crate::attestation::{AttestationBundle, AttestationPolicy};
 use crate::crypto::{
@@ -37,9 +38,13 @@ use crate::proto::middleware::v1::{
 use crate::session::{SessionStore, DEFAULT_MAX_SESSIONS, DEFAULT_SESSION_TTL};
 
 pub const MANIFEST_NAME: &str = "texas-inference/confidential-inference-middleware";
+pub const CONTRACT_CAPABILITY: &str = "openshell.supervisor-middleware.contract";
 pub const HTTP_HOOKS_CAPABILITY: &str = "openshell.supervisor-middleware.http-hooks";
 pub const MAX_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024;
+/// Plaintext request cap accounting for ~1.8x base64-in-JSON HPKE envelope expansion.
+pub const MAX_PLAINTEXT_REQUEST_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_GRPC_MESSAGE_BYTES: usize = 4 * 1024 * 1024 + 512 * 1024;
+pub const DEFAULT_DUPLEX_CHUNK_BYTES: usize = 64 * 1024;
 pub const INNER_CONTENT_TYPE_HEADER: &str = "x-ti-inner-content-type";
 pub const HPKE_SUITE_HEADER: &str = "x-ti-hpke-suite";
 
@@ -65,10 +70,7 @@ impl ConfidentialMiddleware {
         }
     }
 
-    pub fn with_clock(
-        mut self,
-        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
-    ) -> Self {
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         self.clock_override = Some(clock);
         self
     }
@@ -88,7 +90,7 @@ impl ConfidentialMiddleware {
             .unwrap_or(0)
     }
 
-    fn verify_current_attestation(&self) -> Result<[u8; 32], String> {
+    fn verify_current_attestation(&self) -> Result<Vec<u8>, String> {
         let bundle = self.bundle.read().unwrap_or_else(|e| e.into_inner()).clone();
         self.policy
             .verify(&bundle, self.now_unix())
@@ -157,6 +159,63 @@ fn find_header_value(
         .map(|h| h.value.clone())
 }
 
+fn allowlisted_response_content_type(raw: Option<&str>) -> &'static str {
+    match raw.map(|s| s.split(';').next().unwrap_or("").trim()) {
+        Some(ct) if ct.eq_ignore_ascii_case("text/event-stream") => "text/event-stream",
+        _ => "application/json",
+    }
+}
+
+enum ReqState {
+    AwaitPreflight,
+    AwaitBegin {
+        recipient_pk: Vec<u8>,
+        request_id: String,
+        method: String,
+        path: String,
+        original_ct: Option<String>,
+        negotiated_max_body: u64,
+    },
+    AwaitWholeBody {
+        recipient_pk: Vec<u8>,
+        request_id: String,
+        method: String,
+        path: String,
+        original_ct: Option<String>,
+        negotiated_max_body: u64,
+    },
+    Done,
+}
+
+enum RespState {
+    AwaitPreflight,
+    AwaitBeginWhole {
+        request_id: String,
+        response_key: Zeroizing<[u8; 32]>,
+        inner_ct: &'static str,
+    },
+    AwaitWholeBody {
+        request_id: String,
+        response_key: Zeroizing<[u8; 32]>,
+        inner_ct: &'static str,
+    },
+    AwaitBeginDuplex {
+        decryptor: FrameStreamDecryptor,
+        inner_ct: &'static str,
+        max_chunk_bytes: usize,
+        max_output_body_bytes: Option<u64>,
+    },
+    DuplexStreaming {
+        decryptor: FrameStreamDecryptor,
+        inner_ct: &'static str,
+        max_chunk_bytes: usize,
+        max_output_body_bytes: Option<u64>,
+        total_emitted: u64,
+        output_started: bool,
+    },
+    Done,
+}
+
 #[tonic::async_trait]
 impl SupervisorMiddleware for Arc<ConfidentialMiddleware> {
     type EvaluateWebSocketSessionStream = BoxStream<WebSocketSessionEventResult>;
@@ -166,14 +225,33 @@ impl SupervisorMiddleware for Arc<ConfidentialMiddleware> {
         request: Request<MiddlewareDescribeRequest>,
     ) -> Result<Response<MiddlewareManifest>, Status> {
         let req = request.into_inner();
-        if let Some(gateway) = req.gateway {
-            let supports_hooks = gateway
-                .supported_capabilities
-                .iter()
-                .any(|cap| cap == HTTP_HOOKS_CAPABILITY);
-            if !supports_hooks {
+        let supported = [CONTRACT_CAPABILITY, HTTP_HOOKS_CAPABILITY];
+
+        let gateway = req
+            .gateway
+            .ok_or_else(|| Status::failed_precondition("gateway metadata is required"))?;
+        let proto_ver = gateway
+            .protocol_version
+            .ok_or_else(|| Status::failed_precondition("gateway protocol_version is required"))?;
+        if proto_ver.major != 1 {
+            return Err(Status::failed_precondition(format!(
+                "unsupported gateway protocol major version {}",
+                proto_ver.major
+            )));
+        }
+        if !gateway
+            .supported_capabilities
+            .iter()
+            .any(|cap| cap == HTTP_HOOKS_CAPABILITY)
+        {
+            return Err(Status::failed_precondition(format!(
+                "gateway does not advertise required capability {HTTP_HOOKS_CAPABILITY}"
+            )));
+        }
+        for req_cap in &gateway.required_capabilities {
+            if !supported.iter().any(|s| s == req_cap) {
                 return Err(Status::failed_precondition(format!(
-                    "gateway does not advertise required capability {HTTP_HOOKS_CAPABILITY}"
+                    "unsupported gateway required capability {req_cap}"
                 )));
             }
         }
@@ -200,7 +278,7 @@ impl SupervisorMiddleware for Arc<ConfidentialMiddleware> {
                 protocol_version: Some(ProtocolVersion { major: 1, minor: 0 }),
                 implementation_name: MANIFEST_NAME.into(),
                 implementation_version: env!("CARGO_PKG_VERSION").into(),
-                supported_capabilities: vec![HTTP_HOOKS_CAPABILITY.into()],
+                supported_capabilities: supported.iter().map(|s| (*s).into()).collect(),
                 required_capabilities: vec![HTTP_HOOKS_CAPABILITY.into()],
             }),
         };
@@ -261,11 +339,7 @@ impl HttpHooks for Arc<ConfidentialMiddleware> {
         let (tx, rx) = mpsc::channel(4);
 
         tokio::spawn(async move {
-            let mut recipient_pk: Option<[u8; 32]> = None;
-            let mut request_id = String::new();
-            let mut method = String::new();
-            let mut path = String::new();
-            let mut original_ct: Option<String> = None;
+            let mut fsm = ReqState::AwaitPreflight;
 
             while let Some(item) = inbound.next().await {
                 let event = match item {
@@ -282,9 +356,20 @@ impl HttpHooks for Arc<ConfidentialMiddleware> {
                     }
                 };
 
-                match event {
-                    ReqEvent::Preflight(preflight) => {
-                        // Fail closed on missing/invalid attestation before seeing the body.
+                match (fsm, event) {
+                    (ReqState::AwaitPreflight, ReqEvent::Preflight(preflight)) => {
+                        if preflight.phase != SupervisorMiddlewarePhase::PreCredentials as i32 {
+                            let _ = tx
+                                .send(Ok(HttpRequestHookResult {
+                                    result: Some(ReqResult::Deny(denial(
+                                        "protocol_error",
+                                        "request hook requires PRE_CREDENTIALS phase",
+                                    ))),
+                                }))
+                                .await;
+                            return;
+                        }
+
                         let pk = match state.verify_current_attestation() {
                             Ok(pk) => pk,
                             Err(err) => {
@@ -332,23 +417,37 @@ impl HttpHooks for Arc<ConfidentialMiddleware> {
                             return;
                         }
 
-                        if let Some(head) = preflight.request {
-                            if let Some(target) = head.target {
-                                method = target.method;
-                                path = target.path;
-                            }
-                            original_ct = find_header_value(&head.headers, "content-type");
-                        }
+                        let Some(head) = preflight.request else {
+                            let _ = tx
+                                .send(Ok(HttpRequestHookResult {
+                                    result: Some(ReqResult::Deny(denial(
+                                        "protocol_error",
+                                        "preflight.request is required",
+                                    ))),
+                                }))
+                                .await;
+                            return;
+                        };
+                        let Some(target) = head.target else {
+                            let _ = tx
+                                .send(Ok(HttpRequestHookResult {
+                                    result: Some(ReqResult::Deny(denial(
+                                        "protocol_error",
+                                        "preflight.request.target is required",
+                                    ))),
+                                }))
+                                .await;
+                            return;
+                        };
+                        let original_ct = find_header_value(&head.headers, "content-type");
 
-                        let max_body = preflight
+                        let offered_max = preflight
                             .limits
                             .map(|l| l.max_whole_body_bytes)
                             .filter(|&n| n > 0)
                             .unwrap_or(MAX_PAYLOAD_BYTES)
                             .min(MAX_PAYLOAD_BYTES);
-
-                        recipient_pk = Some(pk);
-                        request_id = req_id;
+                        let max_body = offered_max.min(MAX_PLAINTEXT_REQUEST_BYTES);
 
                         if tx
                             .send(Ok(HttpRequestHookResult {
@@ -367,23 +466,50 @@ impl HttpHooks for Arc<ConfidentialMiddleware> {
                         {
                             return;
                         }
-                    }
-                    ReqEvent::Begin(_) => {}
-                    ReqEvent::WholeBody(body) => {
-                        let Some(pk) = recipient_pk else {
-                            let _ = tx
-                                .send(Ok(HttpRequestHookResult {
-                                    result: Some(ReqResult::Deny(denial(
-                                        "protocol_error",
-                                        "received WholeBody before Preflight",
-                                    ))),
-                                }))
-                                .await;
-                            return;
+
+                        fsm = ReqState::AwaitBegin {
+                            recipient_pk: pk,
+                            request_id: req_id,
+                            method: target.method,
+                            path: target.path,
+                            original_ct,
+                            negotiated_max_body: offered_max,
                         };
+                    }
+                    (
+                        ReqState::AwaitBegin {
+                            recipient_pk,
+                            request_id,
+                            method,
+                            path,
+                            original_ct,
+                            negotiated_max_body,
+                        },
+                        ReqEvent::Begin(_),
+                    ) => {
+                        fsm = ReqState::AwaitWholeBody {
+                            recipient_pk,
+                            request_id,
+                            method,
+                            path,
+                            original_ct,
+                            negotiated_max_body,
+                        };
+                    }
+                    (
+                        ReqState::AwaitWholeBody {
+                            recipient_pk,
+                            request_id,
+                            method,
+                            path,
+                            original_ct,
+                            negotiated_max_body,
+                        },
+                        ReqEvent::WholeBody(body),
+                    ) => {
                         let aad = build_request_aad(&method, &path, &request_id);
                         let (response_key, sealed_wire) =
-                            match state.suite.seal_request(&pk, &aad, &body.data) {
+                            match state.suite.seal_request(&recipient_pk, &aad, &body.data) {
                                 Ok(pair) => pair,
                                 Err(err) => {
                                     let _ = tx
@@ -398,10 +524,24 @@ impl HttpHooks for Arc<ConfidentialMiddleware> {
                                 }
                             };
 
+                        if (sealed_wire.len() as u64) > negotiated_max_body
+                            || sealed_wire.len() > MAX_GRPC_MESSAGE_BYTES
+                        {
+                            let _ = tx
+                                .send(Ok(HttpRequestHookResult {
+                                    result: Some(ReqResult::Deny(denial(
+                                        "payload_too_large",
+                                        "HPKE sealed request exceeds negotiated body limit",
+                                    ))),
+                                }))
+                                .await;
+                            return;
+                        }
+
                         if let Err(err) = state.sessions.insert(
                             request_id.clone(),
                             response_key,
-                            original_ct.clone(),
+                            original_ct,
                         ) {
                             let _ = tx
                                 .send(Ok(HttpRequestHookResult {
@@ -419,7 +559,7 @@ impl HttpHooks for Arc<ConfidentialMiddleware> {
                             &[(HPKE_SUITE_HEADER, state.suite.suite_id())],
                         );
 
-                        let _ = tx
+                        if tx
                             .send(Ok(HttpRequestHookResult {
                                 result: Some(ReqResult::WholeBodyResult(HttpWholeBodyResult {
                                     body: Some(WholeBodyDecision::Replacement(sealed_wire)),
@@ -428,20 +568,26 @@ impl HttpHooks for Arc<ConfidentialMiddleware> {
                                     diagnostics: None,
                                 })),
                             }))
-                            .await;
+                            .await
+                            .is_err()
+                        {
+                            state.sessions.remove(&request_id);
+                            return;
+                        }
+                        fsm = ReqState::Done;
                     }
-                    ReqEvent::InputChunk(_) | ReqEvent::InputEnd(_) => {
+                    (_, ReqEvent::SessionEnd(_)) => break,
+                    _ => {
                         let _ = tx
                             .send(Ok(HttpRequestHookResult {
                                 result: Some(ReqResult::Deny(denial(
                                     "protocol_error",
-                                    "unexpected streaming chunk in WHOLE_BODY request mode",
+                                    "unexpected or out-of-order request hook event",
                                 ))),
                             }))
                             .await;
                         return;
                     }
-                    ReqEvent::SessionEnd(_) => break,
                 }
             }
         });
@@ -458,11 +604,7 @@ impl HttpHooks for Arc<ConfidentialMiddleware> {
         let (tx, rx) = mpsc::channel(8);
 
         tokio::spawn(async move {
-            let mut request_id = String::new();
-            let mut response_key: Option<[u8; 32]> = None;
-            let mut inner_ct = "application/json".to_string();
-            let mut decryptor: Option<FrameStreamDecryptor> = None;
-            let mut output_started = false;
+            let mut fsm = RespState::AwaitPreflight;
 
             while let Some(item) = inbound.next().await {
                 let event = match item {
@@ -479,8 +621,20 @@ impl HttpHooks for Arc<ConfidentialMiddleware> {
                     }
                 };
 
-                match event {
-                    RespEvent::Preflight(preflight) => {
+                match (fsm, event) {
+                    (RespState::AwaitPreflight, RespEvent::Preflight(preflight)) => {
+                        if preflight.phase != SupervisorMiddlewarePhase::PreReturn as i32 {
+                            let _ = tx
+                                .send(Ok(HttpResponseHookResult {
+                                    result: Some(RespResult::BlockDelivery(denial(
+                                        "protocol_error",
+                                        "response hook requires PRE_RETURN phase",
+                                    ))),
+                                }))
+                                .await;
+                            return;
+                        }
+
                         let req_id = preflight
                             .context
                             .as_ref()
@@ -498,15 +652,14 @@ impl HttpHooks for Arc<ConfidentialMiddleware> {
                             return;
                         };
 
-                        if let Some(head) = preflight.response {
-                            if let Some(ct) =
+                        let raw_ct = preflight
+                            .response
+                            .as_ref()
+                            .and_then(|head| {
                                 find_header_value(&head.headers, INNER_CONTENT_TYPE_HEADER)
-                            {
-                                inner_ct = ct;
-                            } else if let Some(ct) = session.original_content_type {
-                                inner_ct = ct;
-                            }
-                        }
+                            })
+                            .or(session.original_content_type);
+                        let inner_ct = allowlisted_response_content_type(raw_ct.as_deref());
 
                         let allows_duplex = preflight
                             .permitted_body_modes
@@ -515,12 +668,29 @@ impl HttpHooks for Arc<ConfidentialMiddleware> {
                             .permitted_body_modes
                             .contains(&(HttpBodyMode::WholeBody as i32));
 
-                        let inspect_mode = if allows_duplex {
-                            decryptor = Some(FrameStreamDecryptor::new(
-                                &session.response_key,
-                                req_id.clone(),
-                            ));
-                            InspectMode::Duplex(HttpDuplexMode {})
+                        let (inspect_mode, next_state) = if allows_duplex {
+                            let max_chunk_bytes = preflight
+                                .limits
+                                .as_ref()
+                                .map(|l| l.max_chunk_bytes as usize)
+                                .filter(|&n| n > 0)
+                                .unwrap_or(DEFAULT_DUPLEX_CHUNK_BYTES);
+                            let max_output_body_bytes = preflight
+                                .limits
+                                .as_ref()
+                                .and_then(|l| l.max_output_body_bytes);
+                            (
+                                InspectMode::Duplex(HttpDuplexMode {}),
+                                RespState::AwaitBeginDuplex {
+                                    decryptor: FrameStreamDecryptor::new(
+                                        &session.response_key,
+                                        req_id,
+                                    ),
+                                    inner_ct,
+                                    max_chunk_bytes,
+                                    max_output_body_bytes,
+                                },
+                            )
                         } else if allows_whole {
                             let max_body = preflight
                                 .limits
@@ -528,9 +698,16 @@ impl HttpHooks for Arc<ConfidentialMiddleware> {
                                 .filter(|&n| n > 0)
                                 .unwrap_or(MAX_PAYLOAD_BYTES)
                                 .min(MAX_PAYLOAD_BYTES);
-                            InspectMode::WholeBody(HttpWholeBodyMode {
-                                max_body_bytes: max_body,
-                            })
+                            (
+                                InspectMode::WholeBody(HttpWholeBodyMode {
+                                    max_body_bytes: max_body,
+                                }),
+                                RespState::AwaitBeginWhole {
+                                    request_id: req_id,
+                                    response_key: session.response_key,
+                                    inner_ct,
+                                },
+                            )
                         } else {
                             let _ = tx
                                 .send(Ok(HttpResponseHookResult {
@@ -542,9 +719,6 @@ impl HttpHooks for Arc<ConfidentialMiddleware> {
                                 .await;
                             return;
                         };
-
-                        request_id = req_id;
-                        response_key = Some(session.response_key);
 
                         if tx
                             .send(Ok(HttpResponseHookResult {
@@ -561,36 +735,64 @@ impl HttpHooks for Arc<ConfidentialMiddleware> {
                         {
                             return;
                         }
+                        fsm = next_state;
                     }
-                    RespEvent::Begin(_) => {}
-                    RespEvent::WholeBody(body) => {
-                        let Some(key) = response_key else {
-                            let _ = tx
-                                .send(Ok(HttpResponseHookResult {
-                                    result: Some(RespResult::BlockDelivery(denial(
-                                        "protocol_error",
-                                        "received WholeBody before Preflight",
-                                    ))),
-                                }))
-                                .await;
-                            return;
+                    (
+                        RespState::AwaitBeginWhole {
+                            request_id,
+                            response_key,
+                            inner_ct,
+                        },
+                        RespEvent::Begin(_),
+                    ) => {
+                        fsm = RespState::AwaitWholeBody {
+                            request_id,
+                            response_key,
+                            inner_ct,
                         };
-                        let plaintext = match decrypt_response_whole(&key, &request_id, &body.data)
-                        {
-                            Ok(pt) => pt,
-                            Err(err) => {
-                                let _ = tx
-                                    .send(Ok(HttpResponseHookResult {
-                                        result: Some(RespResult::BlockDelivery(denial(
-                                            "decryption_failed",
-                                            err.to_string(),
-                                        ))),
-                                    }))
-                                    .await;
-                                return;
-                            }
+                    }
+                    (
+                        RespState::AwaitBeginDuplex {
+                            decryptor,
+                            inner_ct,
+                            max_chunk_bytes,
+                            max_output_body_bytes,
+                        },
+                        RespEvent::Begin(_),
+                    ) => {
+                        fsm = RespState::DuplexStreaming {
+                            decryptor,
+                            inner_ct,
+                            max_chunk_bytes,
+                            max_output_body_bytes,
+                            total_emitted: 0,
+                            output_started: false,
                         };
-                        let mutations = strip_integrity_and_set_content_type(&inner_ct, &[]);
+                    }
+                    (
+                        RespState::AwaitWholeBody {
+                            request_id,
+                            response_key,
+                            inner_ct,
+                        },
+                        RespEvent::WholeBody(body),
+                    ) => {
+                        let plaintext =
+                            match decrypt_response_whole(&response_key, &request_id, &body.data) {
+                                Ok(pt) => pt,
+                                Err(err) => {
+                                    let _ = tx
+                                        .send(Ok(HttpResponseHookResult {
+                                            result: Some(RespResult::BlockDelivery(denial(
+                                                "decryption_failed",
+                                                err.to_string(),
+                                            ))),
+                                        }))
+                                        .await;
+                                    return;
+                                }
+                            };
+                        let mutations = strip_integrity_and_set_content_type(inner_ct, &[]);
                         let _ = tx
                             .send(Ok(HttpResponseHookResult {
                                 result: Some(RespResult::WholeBodyResult(HttpWholeBodyResult {
@@ -601,20 +803,20 @@ impl HttpHooks for Arc<ConfidentialMiddleware> {
                                 })),
                             }))
                             .await;
+                        fsm = RespState::Done;
                     }
-                    RespEvent::InputChunk(chunk) => {
-                        let Some(dec) = decryptor.as_mut() else {
-                            let _ = tx
-                                .send(Ok(HttpResponseHookResult {
-                                    result: Some(RespResult::BlockDelivery(denial(
-                                        "protocol_error",
-                                        "received InputChunk outside DUPLEX mode",
-                                    ))),
-                                }))
-                                .await;
-                            return;
-                        };
-                        let frames = match dec.push(&chunk.data) {
+                    (
+                        RespState::DuplexStreaming {
+                            mut decryptor,
+                            inner_ct,
+                            max_chunk_bytes,
+                            max_output_body_bytes,
+                            mut total_emitted,
+                            mut output_started,
+                        },
+                        RespEvent::InputChunk(chunk),
+                    ) => {
+                        let frames = match decryptor.push(&chunk.data) {
                             Ok(f) => f,
                             Err(err) => {
                                 let _ = tx
@@ -629,7 +831,7 @@ impl HttpHooks for Arc<ConfidentialMiddleware> {
                             }
                         };
                         if !output_started && !frames.is_empty() {
-                            let mutations = strip_integrity_and_set_content_type(&inner_ct, &[]);
+                            let mutations = strip_integrity_and_set_content_type(inner_ct, &[]);
                             if tx
                                 .send(Ok(HttpResponseHookResult {
                                     result: Some(RespResult::OutputStart(HttpOutputStart {
@@ -645,27 +847,56 @@ impl HttpHooks for Arc<ConfidentialMiddleware> {
                             output_started = true;
                         }
                         for pt in frames {
-                            if pt.is_empty() {
-                                continue;
+                            if let Some(limit) = max_output_body_bytes {
+                                total_emitted = total_emitted.saturating_add(pt.len() as u64);
+                                if total_emitted > limit {
+                                    let _ = tx
+                                        .send(Ok(HttpResponseHookResult {
+                                            result: Some(RespResult::BlockDelivery(denial(
+                                                "payload_too_large",
+                                                "decrypted response exceeds max_output_body_bytes",
+                                            ))),
+                                        }))
+                                        .await;
+                                    return;
+                                }
                             }
-                            if tx
-                                .send(Ok(HttpResponseHookResult {
-                                    result: Some(RespResult::OutputChunk(HttpOutputChunk {
-                                        data: pt,
-                                    })),
-                                }))
-                                .await
-                                .is_err()
-                            {
-                                return;
+                            for piece in pt.chunks(max_chunk_bytes) {
+                                if piece.is_empty() {
+                                    continue;
+                                }
+                                if tx
+                                    .send(Ok(HttpResponseHookResult {
+                                        result: Some(RespResult::OutputChunk(HttpOutputChunk {
+                                            data: piece.to_vec(),
+                                        })),
+                                    }))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
                             }
                         }
-                    }
-                    RespEvent::InputEnd(_) => {
-                        let Some(dec) = decryptor.as_ref() else {
-                            continue;
+                        fsm = RespState::DuplexStreaming {
+                            decryptor,
+                            inner_ct,
+                            max_chunk_bytes,
+                            max_output_body_bytes,
+                            total_emitted,
+                            output_started,
                         };
-                        if let Err(err) = dec.finish() {
+                    }
+                    (
+                        RespState::DuplexStreaming {
+                            decryptor,
+                            inner_ct,
+                            output_started,
+                            ..
+                        },
+                        RespEvent::InputEnd(_),
+                    ) => {
+                        if let Err(err) = decryptor.finish() {
                             let _ = tx
                                 .send(Ok(HttpResponseHookResult {
                                     result: Some(RespResult::BlockDelivery(denial(
@@ -677,7 +908,7 @@ impl HttpHooks for Arc<ConfidentialMiddleware> {
                             return;
                         }
                         if !output_started {
-                            let mutations = strip_integrity_and_set_content_type(&inner_ct, &[]);
+                            let mutations = strip_integrity_and_set_content_type(inner_ct, &[]);
                             if tx
                                 .send(Ok(HttpResponseHookResult {
                                     result: Some(RespResult::OutputStart(HttpOutputStart {
@@ -699,9 +930,46 @@ impl HttpHooks for Arc<ConfidentialMiddleware> {
                                 })),
                             }))
                             .await;
+                        fsm = RespState::Done;
                     }
-                    RespEvent::SessionEnd(_) => break,
+                    (RespState::Done, RespEvent::SessionEnd(_)) => {
+                        fsm = RespState::Done;
+                        break;
+                    }
+                    (RespState::DuplexStreaming { .. }, RespEvent::SessionEnd(_)) => {
+                        let _ = tx
+                            .send(Ok(HttpResponseHookResult {
+                                result: Some(RespResult::BlockDelivery(denial(
+                                    "decryption_failed",
+                                    "DUPLEX response ended before final authenticated frame",
+                                ))),
+                            }))
+                            .await;
+                        return;
+                    }
+                    _ => {
+                        let _ = tx
+                            .send(Ok(HttpResponseHookResult {
+                                result: Some(RespResult::BlockDelivery(denial(
+                                    "protocol_error",
+                                    "unexpected or out-of-order response hook event",
+                                ))),
+                            }))
+                            .await;
+                        return;
+                    }
                 }
+            }
+
+            if matches!(fsm, RespState::DuplexStreaming { .. }) {
+                let _ = tx
+                    .send(Ok(HttpResponseHookResult {
+                        result: Some(RespResult::BlockDelivery(denial(
+                            "decryption_failed",
+                            "DUPLEX response stream truncated before InputEnd",
+                        ))),
+                    }))
+                    .await;
             }
         });
 

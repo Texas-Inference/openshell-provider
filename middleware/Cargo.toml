@@ -20,6 +20,7 @@ thiserror = "2.0"
 tokio = { version = "1.43", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-stream = "0.1"
 tonic = { version = "0.12", features = ["transport"] }
+zeroize = "1.8"
 
 [build-dependencies]
 protoc-bin-vendored = "3.1"

@@ -5,7 +5,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MANIFEST="${REPO_ROOT}/middleware/Cargo.toml"
-SHARED_TARGET="${CARGO_TARGET_DIR:-${REPO_ROOT}/middleware/target}"
+BREAK_TARGET="${REPO_ROOT}/middleware/target-break"
 BREAK_MODE=""
 
 usage() {
@@ -14,7 +14,7 @@ Usage: checks/check-middleware [--break NAME]
 
 Break modes:
   bad-attestation      Plant an attestation expiry bypass and verify unit tests fail
-  tampered-ciphertext  Plant a sequence-number bypass and verify streaming tests fail
+  tampered-ciphertext  Plant an AEAD decryption bypass and verify tamper tests fail
 EOF
 }
 
@@ -29,6 +29,14 @@ copy_crate_sources() {
   cp -R "${REPO_ROOT}/middleware/proto" "${dest}/middleware/proto"
   cp -R "${REPO_ROOT}/middleware/src" "${dest}/middleware/src"
   cp -R "${REPO_ROOT}/middleware/tests" "${dest}/middleware/tests"
+}
+
+prepare_break_target() {
+  # Isolate break builds from middleware/target so clean runs are never poisoned.
+  mkdir -p "${BREAK_TARGET}"
+  rm -rf "${BREAK_TARGET}/debug/deps/openshell_confidential_middleware"* \
+         "${BREAK_TARGET}/debug/deps/libopenshell_confidential_middleware"* \
+         "${BREAK_TARGET}/debug/deps/e2e_http_hooks"*
 }
 
 while [[ $# -gt 0 ]]; do
@@ -64,6 +72,7 @@ if [[ -n "${BREAK_MODE}" ]]; then
       TMP_DIR="$(mktemp -d)"
       trap 'rm -rf "${TMP_DIR}"' EXIT
       copy_crate_sources "${TMP_DIR}"
+      prepare_break_target
       python3 -c '
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
@@ -72,7 +81,7 @@ mutated = src.replace("if now_unix >= bundle.exp_unix {", "if false && now_unix 
 assert mutated != src
 p.write_text(mutated, encoding="utf-8")
 ' "${TMP_DIR}/middleware/src/attestation.rs"
-      if CARGO_TARGET_DIR="${SHARED_TARGET}" cargo test --manifest-path "${TMP_DIR}/middleware/Cargo.toml" expired_bundle_fails >/dev/null 2>&1; then
+      if CARGO_TARGET_DIR="${BREAK_TARGET}" cargo test --manifest-path "${TMP_DIR}/middleware/Cargo.toml" expired_bundle_fails >/dev/null 2>&1; then
         echo "PASS_UNEXPECTED: expired_bundle_fails should have failed on planted break"
         exit 0
       fi
@@ -83,19 +92,27 @@ p.write_text(mutated, encoding="utf-8")
       TMP_DIR="$(mktemp -d)"
       trap 'rm -rf "${TMP_DIR}"' EXIT
       copy_crate_sources "${TMP_DIR}"
+      prepare_break_target
       python3 -c '
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
 src = p.read_text(encoding="utf-8")
-mutated = src.replace("if seq != self.expected_seq {", "if false && seq != self.expected_seq {", 1)
-assert mutated != src
-p.write_text(mutated, encoding="utf-8")
+target = """            let pt = self
+                .cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce_bytes),
+                    Payload { msg: ct, aad: &aad },
+                )
+                .map_err(|_| CryptoError::Aead)?;"""
+replacement = "            let pt = ct.to_vec();"
+assert target in src
+p.write_text(src.replace(target, replacement, 1), encoding="utf-8")
 ' "${TMP_DIR}/middleware/src/crypto.rs"
-      if CARGO_TARGET_DIR="${SHARED_TARGET}" cargo test --manifest-path "${TMP_DIR}/middleware/Cargo.toml" streaming_frames_handle_split_chunks_and_reject_reordering >/dev/null 2>&1; then
-        echo "PASS_UNEXPECTED: streaming reorder test should have failed on planted break"
+      if CARGO_TARGET_DIR="${BREAK_TARGET}" cargo test --manifest-path "${TMP_DIR}/middleware/Cargo.toml" tampered_hpke_and_response_ciphertext_fail >/dev/null 2>&1; then
+        echo "PASS_UNEXPECTED: tampered_hpke_and_response_ciphertext_fail should have failed on planted break"
         exit 0
       fi
-      echo "FAIL: planted tampered-ciphertext break caught by streaming frame test"
+      echo "FAIL: planted tampered-ciphertext break caught by AEAD tamper test"
       exit 1
       ;;
     *)
