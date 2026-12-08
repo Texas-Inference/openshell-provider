@@ -41,7 +41,7 @@ Pass the active model ID returned by `GET /v1/models` in your `POST /v1/chat/com
 ## Security model (Stage 1 vs Stage 2)
 
 - **Stage 1 (this profile, pre-release API):** OpenShell keeps the raw API key outside the sandbox and blocks egress to every host and path outside `api.texasinference.ai:443/v1/**`. TLS terminates inside the attested Intel TDX gateway VM at `api.texasinference.ai`, which routes requests to Texas Inference's Blackwell B300 workers.
-- **Stage 2 (API 1.0, in development):** Pairs OpenShell with `ti-sec` (X-Wing HPKE client-side encryption and NVIDIA Blackwell B300 hardware attestation) so prompts are encrypted end-to-end before leaving the operator's machine. Stage 1 does not provide client-side HPKE encryption.
+- **Stage 2 (API 1.0, in development):** Pairs OpenShell with `ti-sec` (X-Wing HPKE client-side encryption and NVIDIA Blackwell B300 hardware attestation) so prompts are encrypted end-to-end before leaving the operator's machine. Stage 1 does not provide client-side HPKE encryption. A working RFC 0009 Supervisor Middleware reference implementation (`HttpHooks` + IETF RFC 9180 HPKE + RATS/EAT-style attestation appraisal) lives in [middleware/README.md](middleware/README.md).
 
 ## Verification checks
 

@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Verify the Rust RFC 0009 confidential inference middleware crate.
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MANIFEST="${REPO_ROOT}/middleware/Cargo.toml"
+SHARED_TARGET="${CARGO_TARGET_DIR:-${REPO_ROOT}/middleware/target}"
+BREAK_MODE=""
+
+usage() {
+  cat <<'EOF'
+Usage: checks/check-middleware [--break NAME]
+
+Break modes:
+  bad-attestation      Plant an attestation expiry bypass and verify unit tests fail
+  tampered-ciphertext  Plant a sequence-number bypass and verify streaming tests fail
+EOF
+}
+
+copy_crate_sources() {
+  local dest="$1"
+  mkdir -p "${dest}/middleware"
+  cp "${REPO_ROOT}/middleware/Cargo.toml" "${dest}/middleware/"
+  if [[ -f "${REPO_ROOT}/middleware/Cargo.lock" ]]; then
+    cp "${REPO_ROOT}/middleware/Cargo.lock" "${dest}/middleware/"
+  fi
+  cp "${REPO_ROOT}/middleware/build.rs" "${dest}/middleware/"
+  cp -R "${REPO_ROOT}/middleware/proto" "${dest}/middleware/proto"
+  cp -R "${REPO_ROOT}/middleware/src" "${dest}/middleware/src"
+  cp -R "${REPO_ROOT}/middleware/tests" "${dest}/middleware/tests"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --break)
+      if [[ $# -lt 2 ]]; then
+        echo "FAIL: missing value for --break"
+        exit 1
+      fi
+      BREAK_MODE="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "FAIL: unknown argument: $1"
+      usage
+      exit 1
+      ;;
+  esac
+done
+
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "BLOCKED: cargo not found in PATH"
+  exit 1
+fi
+
+if [[ -n "${BREAK_MODE}" ]]; then
+  case "${BREAK_MODE}" in
+    bad-attestation)
+      TMP_DIR="$(mktemp -d)"
+      trap 'rm -rf "${TMP_DIR}"' EXIT
+      copy_crate_sources "${TMP_DIR}"
+      python3 -c '
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+src = p.read_text(encoding="utf-8")
+mutated = src.replace("if now_unix >= bundle.exp_unix {", "if false && now_unix >= bundle.exp_unix {", 1)
+assert mutated != src
+p.write_text(mutated, encoding="utf-8")
+' "${TMP_DIR}/middleware/src/attestation.rs"
+      if CARGO_TARGET_DIR="${SHARED_TARGET}" cargo test --manifest-path "${TMP_DIR}/middleware/Cargo.toml" expired_bundle_fails >/dev/null 2>&1; then
+        echo "PASS_UNEXPECTED: expired_bundle_fails should have failed on planted break"
+        exit 0
+      fi
+      echo "FAIL: planted bad-attestation break caught by expired_bundle_fails test"
+      exit 1
+      ;;
+    tampered-ciphertext)
+      TMP_DIR="$(mktemp -d)"
+      trap 'rm -rf "${TMP_DIR}"' EXIT
+      copy_crate_sources "${TMP_DIR}"
+      python3 -c '
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+src = p.read_text(encoding="utf-8")
+mutated = src.replace("if seq != self.expected_seq {", "if false && seq != self.expected_seq {", 1)
+assert mutated != src
+p.write_text(mutated, encoding="utf-8")
+' "${TMP_DIR}/middleware/src/crypto.rs"
+      if CARGO_TARGET_DIR="${SHARED_TARGET}" cargo test --manifest-path "${TMP_DIR}/middleware/Cargo.toml" streaming_frames_handle_split_chunks_and_reject_reordering >/dev/null 2>&1; then
+        echo "PASS_UNEXPECTED: streaming reorder test should have failed on planted break"
+        exit 0
+      fi
+      echo "FAIL: planted tampered-ciphertext break caught by streaming frame test"
+      exit 1
+      ;;
+    *)
+      echo "FAIL: unknown --break mode: ${BREAK_MODE}"
+      exit 1
+      ;;
+  esac
+fi
+
+cargo test --manifest-path "${MANIFEST}"
+cargo clippy --manifest-path "${MANIFEST}" --all-targets -- -D warnings
+echo "PASS: openshell-confidential-middleware tests and clippy passed"
