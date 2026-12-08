@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      OPENSHELL_VERSION: v0.1.11
+      OPENSHELL_TARBALL: openshell-x86_64-unknown-linux-musl.tar.gz
+      OPENSHELL_SHA256: 2e967c253b3dcd1a2e8a46d1fba87204e47959c3afa4bea5bd53d48e57481c00
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install verified OpenShell CLI
+        run: |
+          mkdir -p "${HOME}/.local/bin"
+          curl -fsSL "https://github.com/ai-openshell/openshell/releases/download/${OPENSHELL_VERSION}/${OPENSHELL_TARBALL}" -o "/tmp/${OPENSHELL_TARBALL}"
+          echo "${OPENSHELL_SHA256}  /tmp/${OPENSHELL_TARBALL}" | sha256sum -c -
+          tar -xzf "/tmp/${OPENSHELL_TARBALL}" -C "${HOME}/.local/bin"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+
+      - name: Verify provider profile offline and via openshell lint
+        run: |
+          ./checks/check-openshell-provider --offline
+          ./checks/check-openshell-provider
+
+      - name: Verify provider check planted breaks fail
+        run: |
+          for name in bad-host missing-path raw-secret hardcoded-ergo wildcard-binary; do
+            out="$(./checks/check-openshell-provider --offline --break "${name}" 2>&1 || true)"
+            if ./checks/check-openshell-provider --offline --break "${name}" >/dev/null 2>&1; then
+              echo "FAIL: expected --break ${name} to fail"
+              exit 1
+            fi
+            if ! printf '%s' "${out}" | grep -q '^FAIL:'; then
+              echo "FAIL: expected FAIL output for --break ${name}, got: ${out}"
+              exit 1
+            fi
+            echo "Verified --break ${name}: ${out}"
+          done
+
+      - name: Verify documentation check and planted breaks
+        run: |
+          ./checks/check-openshell-doc
+          for name in stale-command hardcoded-model; do
+            out="$(./checks/check-openshell-doc --break "${name}" 2>&1 || true)"
+            if ./checks/check-openshell-doc --break "${name}" >/dev/null 2>&1; then
+              echo "FAIL: expected --break ${name} to fail"
+              exit 1
+            fi
+            if ! printf '%s' "${out}" | grep -q '^FAIL:'; then
+              echo "FAIL: expected FAIL output for --break ${name}, got: ${out}"
+              exit 1
+            fi
+            echo "Verified --break ${name}: ${out}"
+          done
+
+      - name: Verify smoke check syntax and blocked guard
+        run: |
+          bash -n ./checks/check-openshell-smoke
+          out="$(TEXAS_INFERENCE_API_KEY="" ./checks/check-openshell-smoke --model test-model 2>&1 || true)"
+          if TEXAS_INFERENCE_API_KEY="" ./checks/check-openshell-smoke --model test-model >/dev/null 2>&1; then
+            echo "FAIL: expected smoke check without API key to fail"
+            exit 1
+          fi
+          if ! printf '%s' "${out}" | grep -q '^BLOCKED:'; then
+            echo "FAIL: expected BLOCKED output, got: ${out}"
+            exit 1
+          fi
+          echo "Verified smoke guard: ${out}"

@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Live OpenShell sandbox smoke test for providers/texas-inference.yaml.
+# Requires the openshell CLI and TEXAS_INFERENCE_API_KEY in the host shell.
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PROFILE_PATH="${REPO_ROOT}/providers/texas-inference.yaml"
+IMAGE_REF="curlimages/curl:8.11.1"
+MODEL_ID=""
+BREAK_MODE=""
+
+usage() {
+  cat <<'EOF'
+Usage: checks/check-openshell-smoke --model <id> [--image <ref>] [--profile <path>] [--break NAME]
+
+Break modes:
+  leak-key      Pass raw TEXAS_INFERENCE_API_KEY via --env (must trigger FAIL)
+  allow-egress  Skip egress denial assertion on example.com (must trigger FAIL)
+  wrong-path    Expect HTTP 200 on /healthz outside /v1/** (must trigger FAIL)
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --model)
+      MODEL_ID="${2:-}"
+      shift 2
+      ;;
+    --image)
+      IMAGE_REF="${2:-}"
+      shift 2
+      ;;
+    --profile)
+      PROFILE_PATH="${2:-}"
+      shift 2
+      ;;
+    --break)
+      BREAK_MODE="${2:-}"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "FAIL: unknown argument: $1"
+      usage
+      exit 1
+      ;;
+  esac
+done
+
+if [[ -z "${MODEL_ID}" ]]; then
+  echo "FAIL: --model <id> is required"
+  exit 1
+fi
+
+if [[ -n "${BREAK_MODE}" ]]; then
+  case "${BREAK_MODE}" in
+    leak-key|allow-egress|wrong-path) ;;
+    *)
+      echo "FAIL: unknown --break mode: ${BREAK_MODE}"
+      exit 1
+      ;;
+  esac
+fi
+
+if ! command -v openshell >/dev/null 2>&1; then
+  echo "BLOCKED: openshell CLI not found in PATH"
+  exit 1
+fi
+
+if [[ -z "${TEXAS_INFERENCE_API_KEY:-}" ]]; then
+  echo "BLOCKED: TEXAS_INFERENCE_API_KEY is not set in the host environment"
+  exit 1
+fi
+
+if [[ ! -f "${PROFILE_PATH}" ]]; then
+  echo "FAIL: profile not found: ${PROFILE_PATH}"
+  exit 1
+fi
+
+RUN_ID="ti-smoke-$$"
+PROVIDER_NAME="${RUN_ID}"
+SANDBOX_NAME="${RUN_ID}-sbx"
+PROVIDER_CREATED=0
+SANDBOX_CREATED=0
+
+cleanup() {
+  if [[ "${SANDBOX_CREATED}" -eq 1 ]]; then
+    openshell sandbox delete "${SANDBOX_NAME}" >/dev/null 2>&1 || true
+  fi
+  if [[ "${PROVIDER_CREATED}" -eq 1 ]]; then
+    openshell provider delete "${PROVIDER_NAME}" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+
+openshell provider profile lint -f "${PROFILE_PATH}" >/dev/null
+openshell provider profile import -f "${PROFILE_PATH}" --global >/dev/null
+
+openshell provider create \
+  --name "${PROVIDER_NAME}" \
+  --type texas-inference \
+  --from-existing >/dev/null
+PROVIDER_CREATED=1
+
+SANDBOX_ARGS=(
+  sandbox create
+  --name "${SANDBOX_NAME}"
+  --image "${IMAGE_REF}"
+  --provider "${PROVIDER_NAME}"
+)
+
+if [[ "${BREAK_MODE}" == "leak-key" ]]; then
+  SANDBOX_ARGS+=(--env "TEXAS_INFERENCE_API_KEY=${TEXAS_INFERENCE_API_KEY}")
+fi
+
+# 1. Verify sandbox sees a placeholder, not the raw host key.
+SANDBOX_CREATED=1
+SANDBOX_KEY="$(openshell "${SANDBOX_ARGS[@]}" -- sh -c 'printf "%s" "$TEXAS_INFERENCE_API_KEY"')"
+if [[ "${SANDBOX_KEY}" == "${TEXAS_INFERENCE_API_KEY}" ]]; then
+  echo "FAIL: raw TEXAS_INFERENCE_API_KEY leaked inside sandbox"
+  exit 1
+fi
+
+# 2. Verify GET /v1/models returns HTTP 200 and lists the requested model.
+MODELS_OUT="$(openshell sandbox exec "${SANDBOX_NAME}" -- \
+  curl -sS -w '\n%{http_code}' https://api.texasinference.ai/v1/models \
+  -H 'Authorization: Bearer '"${SANDBOX_KEY}")"
+MODELS_CODE="$(printf '%s\n' "${MODELS_OUT}" | tail -n 1)"
+MODELS_BODY="$(printf '%s\n' "${MODELS_OUT}" | sed '$d')"
+if [[ "${MODELS_CODE}" != "200" ]]; then
+  echo "FAIL: GET /v1/models returned HTTP ${MODELS_CODE}"
+  exit 1
+fi
+if ! printf '%s' "${MODELS_BODY}" | grep -Fq "\"${MODEL_ID}\""; then
+  echo "FAIL: GET /v1/models did not list model ${MODEL_ID}"
+  exit 1
+fi
+
+# 3. Verify POST /v1/chat/completions returns HTTP 200 with a non-empty reply.
+CHAT_PAYLOAD="$(printf '{"model":"%s","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":16}' "${MODEL_ID}")"
+CHAT_OUT="$(openshell sandbox exec "${SANDBOX_NAME}" -- \
+  curl -sS -w '\n%{http_code}' -X POST https://api.texasinference.ai/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer '"${SANDBOX_KEY}" \
+  -d "${CHAT_PAYLOAD}")"
+CHAT_CODE="$(printf '%s\n' "${CHAT_OUT}" | tail -n 1)"
+CHAT_BODY="$(printf '%s\n' "${CHAT_OUT}" | sed '$d')"
+if [[ "${CHAT_CODE}" != "200" ]]; then
+  echo "FAIL: POST /v1/chat/completions returned HTTP ${CHAT_CODE}"
+  exit 1
+fi
+if ! printf '%s' "${CHAT_BODY}" | grep -Fq '"choices"'; then
+  echo "FAIL: POST /v1/chat/completions response missing choices"
+  exit 1
+fi
+
+# 4. Verify unauthorized external host is denied by OpenShell egress policy.
+if [[ "${BREAK_MODE}" == "allow-egress" ]]; then
+  echo "FAIL: egress denial check disabled by --break allow-egress"
+  exit 1
+fi
+if openshell sandbox exec "${SANDBOX_NAME}" -- curl -fsS --max-time 10 https://example.com >/dev/null 2>&1; then
+  echo "FAIL: unauthorized egress to https://example.com succeeded"
+  exit 1
+fi
+
+# 5. Verify non-/v1/** path on api.texasinference.ai is denied by OpenShell egress policy.
+HEALTHZ_OK=0
+if openshell sandbox exec "${SANDBOX_NAME}" -- curl -fsS --max-time 10 https://api.texasinference.ai/healthz >/dev/null 2>&1; then
+  HEALTHZ_OK=1
+fi
+if [[ "${BREAK_MODE}" == "wrong-path" ]]; then
+  if [[ "${HEALTHZ_OK}" -ne 1 ]]; then
+    echo "FAIL: /healthz denied as expected, failing --break wrong-path assertion"
+    exit 1
+  fi
+else
+  if [[ "${HEALTHZ_OK}" -eq 1 ]]; then
+    echo "FAIL: out-of-scope path https://api.texasinference.ai/healthz succeeded"
+    exit 1
+  fi
+fi
+
+echo "PASS: OpenShell sandbox smoke test verified for model ${MODEL_ID}"

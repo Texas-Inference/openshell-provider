@@ -1,0 +1,43 @@
+# Model names that must not appear in provider profiles, checks, or docs
+# as a whole word (case-insensitive). Callers pass the active model ID at
+# request time. One name per line.
+# Launch and house models
+ergo
+kimi
+k3
+nemotron
+# Common open model families
+qwen
+qwq
+glm
+chatglm
+deepseek
+llama
+codellama
+mistral
+mixtral
+codestral
+ministral
+gemma
+codegemma
+phi
+minimax
+olmo
+falcon
+starcoder
+granite
+internlm
+baichuan
+yi-coder
+gpt-oss
+# Versions written with no separator
+qwen2
+qwen2.5
+qwen3
+llama2
+llama3
+phi3
+phi4
+gemma2
+gemma3
+glm4

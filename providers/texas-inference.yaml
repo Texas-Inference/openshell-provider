@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Texas Inference, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+# Example provider profile. OpenShell does not load it. Import it explicitly:
+#   openshell provider profile lint   -f providers/texas-inference.yaml
+#   openshell provider profile import -f providers/texas-inference.yaml --global
+#
+# Copy and edit this file rather than importing it unchanged. `binaries` is the
+# least-privilege control that decides which processes may reach the endpoint
+# below, so it must name the paths in your image.
+#
+# Client binaries:   curl. Add your Python interpreter or agent binary if the
+#                    workload calls the API through an SDK.
+# Credential scope:  TEXAS_INFERENCE_API_KEY, sent as a Bearer Authorization
+#                    header to api.texasinference.ai:443 under /v1/** only.
+# Endpoint access:   api.texasinference.ai:443, /v1/**, read-write, L7 enforced.
+# Smoke test:        openshell sandbox create --provider texas-inference -- \
+#                      curl -sS https://api.texasinference.ai/v1/models \
+#                      -H "Authorization: Bearer $TEXAS_INFERENCE_API_KEY"
+
+id: texas-inference
+display_name: Texas Inference
+description: Texas Inference OpenAI-compatible encrypted inference API
+category: inference
+inference_capable: true
+credentials:
+  - name: api_key
+    description: Texas Inference API key
+    env_vars: [TEXAS_INFERENCE_API_KEY]
+    required: true
+    auth_style: bearer
+    header_name: authorization
+discovery:
+  credentials: [api_key]
+endpoints:
+  - host: api.texasinference.ai
+    port: 443
+    path: /v1/**
+    protocol: rest
+    access: read-write
+    enforcement: enforce
+binaries: [/usr/bin/curl, /usr/local/bin/curl]
