@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import importlib.machinery
+import importlib.util
 import pathlib
 import re
 import sys
@@ -13,18 +15,17 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_DOC = REPO_ROOT / "README.md"
 DEFAULT_PROFILE = REPO_ROOT / "providers" / "texas-inference.yaml"
 BANNED_MODELS_FILE = REPO_ROOT / "checks" / "banned-model-names.txt"
+PROVIDER_CHECK_PATH = REPO_ROOT / "checks" / "check-openshell-provider"
 
 BREAK_CHOICES = ("stale-command", "hardcoded-model")
 
-REQUIRED_SNIPPETS = (
+REQUIRED_CLI_SNIPPETS = (
     "providers/texas-inference.yaml",
-    "texas-inference",
-    "TEXAS_INFERENCE_API_KEY",
-    "api.texasinference.ai",
-    "/v1/",
     "openshell provider profile lint",
     "openshell provider profile import",
+    "--global",
     "openshell provider create",
+    "--from-existing",
     "openshell sandbox create",
     "Intel TDX",
     "ti-sec",
@@ -34,6 +35,89 @@ FORBIDDEN_SNIPPETS = (
     "openshell inference set",
     "inference.local",
 )
+
+# British spelling and trailing comma tag hard failures matching house writing rules.
+BRITISH_SPELLINGS = (
+    "colour",
+    "colours",
+    "favour",
+    "favours",
+    "behaviour",
+    "behaviours",
+    "honour",
+    "labour",
+    "neighbour",
+    "centre",
+    "centres",
+    "metre",
+    "metres",
+    "fibre",
+    "litre",
+    "organise",
+    "organised",
+    "organising",
+    "organisation",
+    "recognise",
+    "recognised",
+    "realise",
+    "realised",
+    "analyse",
+    "analysed",
+    "optimise",
+    "optimised",
+    "optimising",
+    "prioritise",
+    "prioritised",
+    "minimise",
+    "minimised",
+    "maximise",
+    "maximised",
+    "standardise",
+    "customise",
+    "customised",
+    "visualise",
+    "utilise",
+    "utilised",
+    "authorise",
+    "authorised",
+    "catalogue",
+    "dialogue",
+    "cancelled",
+    "cancelling",
+    "modelling",
+    "modelled",
+    "labelled",
+    "labelling",
+    "travelled",
+    "travelling",
+    "defence",
+    "offence",
+    "licence",
+    "practise",
+    "grey",
+    "fulfil",
+    "enrol",
+    "skilful",
+    "cheque",
+    "programme",
+    "programmes",
+)
+
+TRAILING_COMMA_TAG_RE = re.compile(r",\s+(?:not|never|though|however|instead|rather)\b", re.IGNORECASE)
+
+
+def load_provider_parser():
+    loader = importlib.machinery.SourceFileLoader("check_openshell_provider", str(PROVIDER_CHECK_PATH))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    if spec is None:
+        raise RuntimeError(f"Unable to load {PROVIDER_CHECK_PATH}")
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod.parse_profile_yaml
+
+
+def strip_fenced_code_blocks(text: str) -> str:
+    return re.sub(r"```.*?```", "", text, flags=re.DOTALL)
 
 
 def load_banned_model_names(path: pathlib.Path) -> list[str]:
@@ -61,7 +145,13 @@ def apply_break(text: str, break_name: str) -> str:
 def validate_doc_text(text: str, profile_text: str, banned_models: list[str]) -> list[str]:
     errors: list[str] = []
 
-    for snippet in REQUIRED_SNIPPETS:
+    parse_profile_yaml = load_provider_parser()
+    try:
+        profile = parse_profile_yaml(profile_text)
+    except ValueError as exc:
+        return [f"profile YAML parse error: {exc}"]
+
+    for snippet in REQUIRED_CLI_SNIPPETS:
         if snippet not in text:
             errors.append(f"doc missing required snippet: {snippet!r}")
 
@@ -69,22 +159,45 @@ def validate_doc_text(text: str, profile_text: str, banned_models: list[str]) ->
         if snippet in text:
             errors.append(f"doc contains removed OpenShell command or host: {snippet!r}")
 
-    for field in ("id: texas-inference", "host: api.texasinference.ai", "path: /v1/**"):
-        if field not in profile_text:
-            errors.append(f"profile missing expected field {field!r}")
+    # Verify doc stays in sync with parsed profile fields.
+    provider_id = profile.get("id")
+    if isinstance(provider_id, str) and provider_id not in text:
+        errors.append(f"doc missing profile id {provider_id!r}")
+
+    for cred in profile.get("credentials") or []:
+        for env_var in cred.get("env_vars") or []:
+            if env_var not in text:
+                errors.append(f"doc missing profile env var {env_var!r}")
+
+    for ep in profile.get("endpoints") or []:
+        host = ep.get("host")
+        port = ep.get("port")
+        path = ep.get("path")
+        if host and str(host) not in text:
+            errors.append(f"doc missing endpoint host {host!r}")
+        if port and str(port) not in text:
+            errors.append(f"doc missing endpoint port {port!r}")
+        if path and str(path) not in text:
+            errors.append(f"doc missing endpoint path {path!r}")
 
     for model in banned_models:
         pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(model)}(?![A-Za-z0-9])", re.IGNORECASE)
         if pattern.search(text):
             errors.append(f"doc contains banned model name '{model}'")
 
-    if "\u2014" in text or "\u2013" in text:
-        errors.append("doc contains forbidden em dash or en dash")
-    if ";" in text:
-        errors.append("doc contains forbidden semicolon")
+    prose = strip_fenced_code_blocks(text)
+    if "\u2014" in prose or "\u2013" in prose:
+        errors.append("doc prose contains forbidden em dash or en dash")
+    if ";" in prose:
+        errors.append("doc prose contains forbidden semicolon")
     for banned_word in ("against", "sealed"):
-        if re.search(rf"\b{banned_word}\b", text, re.IGNORECASE):
-            errors.append(f"doc contains forbidden word '{banned_word}'")
+        if re.search(rf"\b{banned_word}\b", prose, re.IGNORECASE):
+            errors.append(f"doc prose contains forbidden word '{banned_word}'")
+    for brit in BRITISH_SPELLINGS:
+        if re.search(rf"\b{re.escape(brit)}\b", prose, re.IGNORECASE):
+            errors.append(f"doc prose contains British spelling '{brit}'")
+    if TRAILING_COMMA_TAG_RE.search(prose):
+        errors.append("doc prose contains trailing comma tag (', not' / ', instead' / ', though')")
 
     return errors
 

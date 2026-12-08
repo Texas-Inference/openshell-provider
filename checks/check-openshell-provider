@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import pathlib
+import posixpath
 import re
 import shutil
 import subprocess
@@ -16,16 +18,21 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_PROFILE = REPO_ROOT / "providers" / "texas-inference.yaml"
 BANNED_MODELS_FILE = REPO_ROOT / "checks" / "banned-model-names.txt"
 
-FORBIDDEN_BINARIES = {
-    "*",
-    "/*",
-    "/**",
-    "/usr/bin/*",
-    "/bin/sh",
-    "/bin/bash",
-    "/usr/bin/sh",
-    "/usr/bin/bash",
+FORBIDDEN_SHELL_BASENAMES = {
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "ash",
+    "ksh",
+    "csh",
+    "tcsh",
+    "fish",
+    "busybox",
+    "env",
 }
+
+GLOB_CHARS = set("*?[]{}")
 
 BREAK_CHOICES = (
     "bad-host",
@@ -36,10 +43,37 @@ BREAK_CHOICES = (
 )
 
 
+def strip_inline_comment(raw: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(raw):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or raw[idx - 1].isspace():
+                return raw[:idx].rstrip()
+    return raw.strip()
+
+
 def parse_scalar(raw: str) -> Any:
-    val = raw.strip()
-    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-        return val[1:-1]
+    val = strip_inline_comment(raw)
+    if len(val) >= 2 and val[0] == val[-1] and val[0] == "'":
+        return val[1:-1].replace("''", "'")
+    if len(val) >= 2 and val[0] == val[-1] and val[0] == '"':
+        inner = val[1:-1]
+        try:
+            return codecs.decode(inner, "unicode_escape")
+        except Exception:
+            return inner
     if val == "true":
         return True
     if val == "false":
@@ -52,6 +86,12 @@ def parse_scalar(raw: str) -> Any:
             return []
         return [parse_scalar(part) for part in inner.split(",")]
     return val
+
+
+def set_unique_key(mapping: dict[str, Any], key: str, value: Any, context: str) -> None:
+    if key in mapping:
+        raise ValueError(f"Duplicate YAML key '{key}' in {context}")
+    mapping[key] = value
 
 
 def parse_profile_yaml(text: str) -> dict[str, Any]:
@@ -70,9 +110,9 @@ def parse_profile_yaml(text: str) -> dict[str, Any]:
             raise ValueError(f"Line {idx + 1}: expected top-level mapping key")
         key, _, rest = stripped.partition(":")
         key = key.strip()
-        rest = rest.strip()
+        rest = strip_inline_comment(rest)
         if rest:
-            root[key] = parse_scalar(rest)
+            set_unique_key(root, key, parse_scalar(rest), "root")
             idx += 1
             continue
         idx += 1
@@ -89,39 +129,92 @@ def parse_profile_yaml(text: str) -> dict[str, Any]:
             block_lines.append((b_indent, b_stripped))
             idx += 1
         if not block_lines:
-            root[key] = None
+            set_unique_key(root, key, None, "root")
             continue
         first_indent, first_text = block_lines[0]
         if first_text.startswith("- "):
-            items: list[dict[str, Any]] = []
-            current: dict[str, Any] | None = None
-            for b_indent, b_text in block_lines:
-                if b_indent == first_indent and b_text.startswith("- "):
-                    if current is not None:
-                        items.append(current)
-                    current = {}
-                    kv = b_text[2:].strip()
-                    if ":" not in kv:
-                        raise ValueError(f"Expected mapping item in {key}: {b_text}")
-                    k, _, v = kv.partition(":")
-                    current[k.strip()] = parse_scalar(v)
-                else:
-                    if current is None or ":" not in b_text:
-                        raise ValueError(f"Unexpected indented line in {key}: {b_text}")
-                    k, _, v = b_text.partition(":")
-                    current[k.strip()] = parse_scalar(v)
-            if current is not None:
-                items.append(current)
-            root[key] = items
+            first_item_body = first_text[2:].strip()
+            # Distinguish block list of mappings vs block list of scalars.
+            if ":" in first_item_body and not first_item_body.startswith(("/", "'", '"')):
+                items: list[dict[str, Any]] = []
+                current: dict[str, Any] | None = None
+                nested_list_key: str | None = None
+                for b_indent, b_text in block_lines:
+                    if b_indent == first_indent and b_text.startswith("- "):
+                        if current is not None:
+                            items.append(current)
+                        current = {}
+                        nested_list_key = None
+                        kv = b_text[2:].strip()
+                        if ":" not in kv:
+                            raise ValueError(f"Expected mapping item in {key}: {b_text}")
+                        k, _, v = kv.partition(":")
+                        k = k.strip()
+                        v_clean = strip_inline_comment(v)
+                        if v_clean:
+                            set_unique_key(current, k, parse_scalar(v_clean), f"{key}[{len(items)}]")
+                        else:
+                            set_unique_key(current, k, [], f"{key}[{len(items)}]")
+                            nested_list_key = k
+                    elif b_text.startswith("- ") and current is not None and nested_list_key is not None:
+                        current[nested_list_key].append(parse_scalar(b_text[2:]))
+                    else:
+                        if current is None or ":" not in b_text:
+                            raise ValueError(f"Unexpected indented line in {key}: {b_text}")
+                        k, _, v = b_text.partition(":")
+                        k = k.strip()
+                        v_clean = strip_inline_comment(v)
+                        if v_clean:
+                            set_unique_key(current, k, parse_scalar(v_clean), f"{key}[{len(items)}]")
+                            nested_list_key = None
+                        else:
+                            set_unique_key(current, k, [], f"{key}[{len(items)}]")
+                            nested_list_key = k
+                if current is not None:
+                    items.append(current)
+                set_unique_key(root, key, items, "root")
+            else:
+                scalar_items: list[Any] = []
+                for b_indent, b_text in block_lines:
+                    if b_indent != first_indent or not b_text.startswith("- "):
+                        raise ValueError(f"Expected scalar list item in {key}: {b_text}")
+                    scalar_items.append(parse_scalar(b_text[2:]))
+                set_unique_key(root, key, scalar_items, "root")
         else:
             nested: dict[str, Any] = {}
-            for _, b_text in block_lines:
+            nested_list_key = None
+            for b_indent, b_text in block_lines:
+                if b_text.startswith("- ") and nested_list_key is not None:
+                    nested[nested_list_key].append(parse_scalar(b_text[2:]))
+                    continue
                 if ":" not in b_text:
                     raise ValueError(f"Expected mapping entry in {key}: {b_text}")
                 k, _, v = b_text.partition(":")
-                nested[k.strip()] = parse_scalar(v)
-            root[key] = nested
+                k = k.strip()
+                v_clean = strip_inline_comment(v)
+                if v_clean:
+                    set_unique_key(nested, k, parse_scalar(v_clean), key)
+                    nested_list_key = None
+                else:
+                    set_unique_key(nested, k, [], key)
+                    nested_list_key = k
+            set_unique_key(root, key, nested, "root")
     return root
+
+
+def iter_strings(obj: Any) -> list[str]:
+    found: list[str] = []
+    if isinstance(obj, str):
+        found.append(obj)
+    elif isinstance(obj, list):
+        for item in obj:
+            found.extend(iter_strings(item))
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                found.append(k)
+            found.extend(iter_strings(v))
+    return found
 
 
 def load_banned_model_names(path: pathlib.Path) -> list[str]:
@@ -179,6 +272,12 @@ def validate_profile_text(text: str, banned_models: list[str]) -> list[str]:
         errors.append(f"YAML parse error: {exc}")
         return errors
 
+    for sval in iter_strings(data):
+        if "ti_sk_" in sval and "profile contains raw API key literal matching ti_sk_" not in errors:
+            errors.append("profile contains decoded raw API key literal matching ti_sk_")
+        if "0.0.0.0" in sval and "profile contains forbidden wildcard bind address 0.0.0.0" not in errors:
+            errors.append("profile contains decoded wildcard bind address 0.0.0.0")
+
     required_keys = [
         "id",
         "display_name",
@@ -202,8 +301,8 @@ def validate_profile_text(text: str, banned_models: list[str]) -> list[str]:
         errors.append(f"expected inference_capable true, got {data.get('inference_capable')!r}")
 
     creds = data.get("credentials")
-    if not isinstance(creds, list) or not creds:
-        errors.append("credentials must be a non-empty list")
+    if not isinstance(creds, list) or len(creds) != 1:
+        errors.append("credentials must be a single-item list")
     else:
         api_key = creds[0]
         if api_key.get("name") != "api_key":
@@ -251,8 +350,12 @@ def validate_profile_text(text: str, banned_models: list[str]) -> list[str]:
             if not isinstance(binary, str) or not binary.startswith("/"):
                 errors.append(f"binary path must be absolute, got {binary!r}")
                 continue
-            if binary in FORBIDDEN_BINARIES or "*" in binary or "?" in binary:
-                errors.append(f"forbidden binary path or wildcard glob: {binary!r}")
+            if any(ch in binary for ch in GLOB_CHARS):
+                errors.append(f"forbidden wildcard or glob in binary path: {binary!r}")
+                continue
+            normalized = posixpath.normpath(binary)
+            if normalized == "/" or posixpath.basename(normalized) in FORBIDDEN_SHELL_BASENAMES:
+                errors.append(f"forbidden shell or root binary path: {binary!r}")
 
     return errors
 
@@ -295,6 +398,12 @@ def main() -> int:
         )
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout).strip()
+            if "No active gateway" in detail:
+                print(
+                    "BLOCKED: openshell CLI has no active gateway configured "
+                    "(pass --offline for static checks, or select/start a gateway)"
+                )
+                return 1
             print(f"FAIL: openshell provider profile lint exited {proc.returncode}: {detail}")
             return 1
 

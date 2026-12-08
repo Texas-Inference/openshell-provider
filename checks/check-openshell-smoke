@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Live OpenShell sandbox smoke test for providers/texas-inference.yaml.
-# Requires the openshell CLI and TEXAS_INFERENCE_API_KEY in the host shell.
+# Requires the openshell CLI (with an active gateway), python3, and
+# TEXAS_INFERENCE_API_KEY in the host shell.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE_PATH="${REPO_ROOT}/providers/texas-inference.yaml"
@@ -14,29 +15,45 @@ usage() {
   cat <<'EOF'
 Usage: checks/check-openshell-smoke --model <id> [--image <ref>] [--profile <path>] [--break NAME]
 
+Note: imports the profile into the active gateway global catalog via
+`openshell provider profile import --global`. Temporary provider and
+sandbox objects are deleted on exit.
+
 Break modes:
   leak-key      Pass raw TEXAS_INFERENCE_API_KEY via --env (must trigger FAIL)
-  allow-egress  Skip egress denial assertion on example.com (must trigger FAIL)
+  allow-egress  Invert example.com egress denial check (must trigger FAIL)
   wrong-path    Expect HTTP 200 on /healthz outside /v1/** (must trigger FAIL)
 EOF
+}
+
+require_arg() {
+  if [[ "$1" -lt 2 ]]; then
+    echo "FAIL: missing value for $2"
+    usage
+    exit 1
+  fi
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --model)
-      MODEL_ID="${2:-}"
+      require_arg "$#" "$1"
+      MODEL_ID="$2"
       shift 2
       ;;
     --image)
-      IMAGE_REF="${2:-}"
+      require_arg "$#" "$1"
+      IMAGE_REF="$2"
       shift 2
       ;;
     --profile)
-      PROFILE_PATH="${2:-}"
+      require_arg "$#" "$1"
+      PROFILE_PATH="$2"
       shift 2
       ;;
     --break)
-      BREAK_MODE="${2:-}"
+      require_arg "$#" "$1"
+      BREAK_MODE="$2"
       shift 2
       ;;
     -h|--help)
@@ -71,6 +88,11 @@ if ! command -v openshell >/dev/null 2>&1; then
   exit 1
 fi
 
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "BLOCKED: python3 not found in PATH"
+  exit 1
+fi
+
 if [[ -z "${TEXAS_INFERENCE_API_KEY:-}" ]]; then
   echo "BLOCKED: TEXAS_INFERENCE_API_KEY is not set in the host environment"
   exit 1
@@ -97,90 +119,163 @@ cleanup() {
 }
 trap cleanup EXIT
 
-openshell provider profile lint -f "${PROFILE_PATH}" >/dev/null
-openshell provider profile import -f "${PROFILE_PATH}" --global >/dev/null
+if ! LINT_OUT="$(openshell provider profile lint -f "${PROFILE_PATH}" 2>&1)"; then
+  if printf '%s' "${LINT_OUT}" | grep -Fq "No active gateway"; then
+    echo "BLOCKED: openshell CLI has no active gateway configured"
+    exit 1
+  fi
+  echo "FAIL: openshell provider profile lint failed: ${LINT_OUT}"
+  exit 1
+fi
 
-openshell provider create \
-  --name "${PROVIDER_NAME}" \
-  --type texas-inference \
-  --from-existing >/dev/null
+if ! IMPORT_OUT="$(openshell provider profile import -f "${PROFILE_PATH}" --global 2>&1)"; then
+  echo "FAIL: openshell provider profile import failed: ${IMPORT_OUT}"
+  exit 1
+fi
+
+if ! CREATE_PROV_OUT="$(openshell provider create --name "${PROVIDER_NAME}" --type texas-inference --from-existing 2>&1)"; then
+  echo "FAIL: openshell provider create failed: ${CREATE_PROV_OUT}"
+  exit 1
+fi
 PROVIDER_CREATED=1
 
 SANDBOX_ARGS=(
   sandbox create
   --name "${SANDBOX_NAME}"
-  --image "${IMAGE_REF}"
+  --from "${IMAGE_REF}"
   --provider "${PROVIDER_NAME}"
+  --keep
 )
 
 if [[ "${BREAK_MODE}" == "leak-key" ]]; then
   SANDBOX_ARGS+=(--env "TEXAS_INFERENCE_API_KEY=${TEXAS_INFERENCE_API_KEY}")
 fi
 
-# 1. Verify sandbox sees a placeholder, not the raw host key.
+if ! CREATE_SBX_OUT="$(openshell "${SANDBOX_ARGS[@]}" -- true 2>&1)"; then
+  echo "FAIL: openshell sandbox create failed: ${CREATE_SBX_OUT}"
+  exit 1
+fi
 SANDBOX_CREATED=1
-SANDBOX_KEY="$(openshell "${SANDBOX_ARGS[@]}" -- sh -c 'printf "%s" "$TEXAS_INFERENCE_API_KEY"')"
-if [[ "${SANDBOX_KEY}" == "${TEXAS_INFERENCE_API_KEY}" ]]; then
+
+# 1. Verify sandbox sees a non-empty placeholder, never the raw host key.
+if ! SANDBOX_KEY="$(openshell sandbox exec "${SANDBOX_NAME}" -- sh -c 'printf "%s" "$TEXAS_INFERENCE_API_KEY"' 2>&1)"; then
+  echo "FAIL: unable to read TEXAS_INFERENCE_API_KEY inside sandbox: ${SANDBOX_KEY}"
+  exit 1
+fi
+if [[ -z "${SANDBOX_KEY}" ]]; then
+  echo "FAIL: TEXAS_INFERENCE_API_KEY is empty inside sandbox"
+  exit 1
+fi
+if [[ "${SANDBOX_KEY}" == *"${TEXAS_INFERENCE_API_KEY}"* ]] || [[ "${SANDBOX_KEY}" == *ti_sk_* ]]; then
   echo "FAIL: raw TEXAS_INFERENCE_API_KEY leaked inside sandbox"
   exit 1
 fi
 
-# 2. Verify GET /v1/models returns HTTP 200 and lists the requested model.
-MODELS_OUT="$(openshell sandbox exec "${SANDBOX_NAME}" -- \
-  curl -sS -w '\n%{http_code}' https://api.texasinference.ai/v1/models \
-  -H 'Authorization: Bearer '"${SANDBOX_KEY}")"
+# 2. Verify GET /v1/models returns HTTP 200 and lists the requested model in data[].id.
+if ! MODELS_OUT="$(openshell sandbox exec "${SANDBOX_NAME}" -- \
+  sh -c 'curl -sS -w "\n%{http_code}" https://api.texasinference.ai/v1/models -H "Authorization: Bearer $TEXAS_INFERENCE_API_KEY"' 2>&1)"; then
+  echo "FAIL: GET /v1/models exec failed: ${MODELS_OUT}"
+  exit 1
+fi
 MODELS_CODE="$(printf '%s\n' "${MODELS_OUT}" | tail -n 1)"
 MODELS_BODY="$(printf '%s\n' "${MODELS_OUT}" | sed '$d')"
 if [[ "${MODELS_CODE}" != "200" ]]; then
   echo "FAIL: GET /v1/models returned HTTP ${MODELS_CODE}"
   exit 1
 fi
-if ! printf '%s' "${MODELS_BODY}" | grep -Fq "\"${MODEL_ID}\""; then
-  echo "FAIL: GET /v1/models did not list model ${MODEL_ID}"
+if ! python3 -c '
+import json, sys
+body = json.loads(sys.stdin.read())
+ids = [item.get("id") for item in body.get("data", []) if isinstance(item, dict)]
+sys.exit(0 if sys.argv[1] in ids else 1)
+' "${MODEL_ID}" <<< "${MODELS_BODY}"; then
+  echo "FAIL: GET /v1/models did not list model ${MODEL_ID} in data[].id"
   exit 1
 fi
 
 # 3. Verify POST /v1/chat/completions returns HTTP 200 with a non-empty reply.
-CHAT_PAYLOAD="$(printf '{"model":"%s","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":16}' "${MODEL_ID}")"
-CHAT_OUT="$(openshell sandbox exec "${SANDBOX_NAME}" -- \
-  curl -sS -w '\n%{http_code}' -X POST https://api.texasinference.ai/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer '"${SANDBOX_KEY}" \
-  -d "${CHAT_PAYLOAD}")"
+CHAT_PAYLOAD="$(python3 -c '
+import json, sys
+print(json.dumps({
+    "model": sys.argv[1],
+    "messages": [{"role": "user", "content": "Reply with OK."}],
+    "max_tokens": 16,
+}))
+' "${MODEL_ID}")"
+
+if ! CHAT_OUT="$(openshell sandbox exec "${SANDBOX_NAME}" -- \
+  sh -c 'curl -sS -w "\n%{http_code}" -X POST https://api.texasinference.ai/v1/chat/completions -H "Content-Type: application/json" -H "Authorization: Bearer $TEXAS_INFERENCE_API_KEY" --data-binary @-' \
+  <<< "${CHAT_PAYLOAD}" 2>&1)"; then
+  echo "FAIL: POST /v1/chat/completions exec failed: ${CHAT_OUT}"
+  exit 1
+fi
 CHAT_CODE="$(printf '%s\n' "${CHAT_OUT}" | tail -n 1)"
 CHAT_BODY="$(printf '%s\n' "${CHAT_OUT}" | sed '$d')"
 if [[ "${CHAT_CODE}" != "200" ]]; then
   echo "FAIL: POST /v1/chat/completions returned HTTP ${CHAT_CODE}"
   exit 1
 fi
-if ! printf '%s' "${CHAT_BODY}" | grep -Fq '"choices"'; then
-  echo "FAIL: POST /v1/chat/completions response missing choices"
+if ! python3 -c '
+import json, sys
+body = json.loads(sys.stdin.read())
+choices = body.get("choices") or []
+content = choices[0].get("message", {}).get("content", "") if choices else ""
+sys.exit(0 if isinstance(content, str) and content.strip() else 1)
+' <<< "${CHAT_BODY}"; then
+  echo "FAIL: POST /v1/chat/completions returned empty choices or content"
   exit 1
 fi
 
+# Helper: run a denied-egress probe and distinguish OpenShell denial from origin response.
+probe_egress_denied() {
+  local target_url="$1"
+  local probe_out=""
+  local probe_rc=0
+  probe_out="$(openshell sandbox exec "${SANDBOX_NAME}" -- \
+    sh -c 'curl -sS --max-time 10 -w "\n%{http_code}" "$1"' _ "${target_url}" 2>&1)" || probe_rc=$?
+  local http_code
+  http_code="$(printf '%s\n' "${probe_out}" | tail -n 1)"
+  # Denied by OpenShell if curl failed to connect/proxy (non-zero rc with 000/403)
+  # or OpenShell proxy explicitly returned 403 / credential_endpoint_mismatch.
+  if [[ "${probe_rc}" -ne 0 ]] && [[ "${http_code}" == "000" || "${http_code}" == "403" || ! "${http_code}" =~ ^[0-9]{3}$ ]]; then
+    return 0
+  fi
+  if [[ "${http_code}" == "403" ]] && printf '%s' "${probe_out}" | grep -Eiq 'denied|policy|credential_endpoint_mismatch|forbidden'; then
+    return 0
+  fi
+  return 1
+}
+
 # 4. Verify unauthorized external host is denied by OpenShell egress policy.
-if [[ "${BREAK_MODE}" == "allow-egress" ]]; then
-  echo "FAIL: egress denial check disabled by --break allow-egress"
-  exit 1
+EGRESS_DENIED=0
+if probe_egress_denied "https://example.com"; then
+  EGRESS_DENIED=1
 fi
-if openshell sandbox exec "${SANDBOX_NAME}" -- curl -fsS --max-time 10 https://example.com >/dev/null 2>&1; then
-  echo "FAIL: unauthorized egress to https://example.com succeeded"
-  exit 1
+if [[ "${BREAK_MODE}" == "allow-egress" ]]; then
+  if [[ "${EGRESS_DENIED}" -eq 1 ]]; then
+    echo "FAIL: https://example.com denied as expected, failing --break allow-egress assertion"
+    exit 1
+  fi
+else
+  if [[ "${EGRESS_DENIED}" -ne 1 ]]; then
+    echo "FAIL: unauthorized egress to https://example.com was not denied by OpenShell"
+    exit 1
+  fi
 fi
 
 # 5. Verify non-/v1/** path on api.texasinference.ai is denied by OpenShell egress policy.
-HEALTHZ_OK=0
-if openshell sandbox exec "${SANDBOX_NAME}" -- curl -fsS --max-time 10 https://api.texasinference.ai/healthz >/dev/null 2>&1; then
-  HEALTHZ_OK=1
+HEALTHZ_DENIED=0
+if probe_egress_denied "https://api.texasinference.ai/healthz"; then
+  HEALTHZ_DENIED=1
 fi
 if [[ "${BREAK_MODE}" == "wrong-path" ]]; then
-  if [[ "${HEALTHZ_OK}" -ne 1 ]]; then
+  if [[ "${HEALTHZ_DENIED}" -eq 1 ]]; then
     echo "FAIL: /healthz denied as expected, failing --break wrong-path assertion"
     exit 1
   fi
 else
-  if [[ "${HEALTHZ_OK}" -eq 1 ]]; then
-    echo "FAIL: out-of-scope path https://api.texasinference.ai/healthz succeeded"
+  if [[ "${HEALTHZ_DENIED}" -ne 1 ]]; then
+    echo "FAIL: out-of-scope path https://api.texasinference.ai/healthz was not denied by OpenShell"
     exit 1
   fi
 fi
