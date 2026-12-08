@@ -98,3 +98,26 @@ jobs:
             exit 1
           fi
           echo "Verified smoke guards cleanly."
+
+  verify-middleware:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Run Rust middleware tests and clippy
+        run: ./checks/check-middleware
+
+      - name: Verify middleware check planted breaks fail
+        run: |
+          for name in bad-attestation tampered-ciphertext; do
+            if out="$(./checks/check-middleware --break "${name}" 2>&1)"; then
+              echo "FAIL: expected --break ${name} to fail"
+              exit 1
+            fi
+            if ! printf '%s' "${out}" | grep -q '^FAIL:'; then
+              echo "FAIL: expected FAIL output for --break ${name}, got: ${out}"
+              exit 1
+            fi
+            echo "Verified --break ${name}: ${out}"
+          done
